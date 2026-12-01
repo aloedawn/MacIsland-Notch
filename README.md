@@ -53,7 +53,7 @@ Uses Apple’s hardware Dynamic Island path on displays with a notch while keepi
 ## Requirements
 
 - Apple Silicon MacBook with a notch
-- **macOS 27.3 beta, build `26C5035r` or `26C5047e`** (other builds are rejected by default; set `MACISLAND_ALLOW_UNVERIFIED_BUILD=1` to opt in on an unverified build)
+- **macOS 27.3 beta, build `26C5035r`, `26C5047e`, or `26C5056a`** (other builds are rejected by default; set `MACISLAND_ALLOW_UNVERIFIED_BUILD=1` to opt in on an unverified build)
 - Xcode / Apple developer tools with arm64e Swift compiler and macOS 27.2 SDK or later
 - SIP debugging disabled (`csrutil enable --without debug` with `sudo DevToolsSecurity -enable` and `_developer` group membership, or `csrutil disable`; `amfi_get_out_of_my_way=0x1` is **not** required)
 
