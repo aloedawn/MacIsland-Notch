@@ -19,7 +19,7 @@ extern bool mi_is_writable_region(const void *address, size_t bytes);
 // inside Siri AI selects Apple's hardware path without changing global
 // MobileGestalt answers or hooking any method.
 //
-// On 26C5035r and 26C5047e the cached fast path is:
+// On 26C5035r, 26C5047e, and 26C5056a the cached fast path is:
 //   adrp x8, sOnce@PAGE;  ldr x8, [x8, sOnce@PAGEOFF]; cmn x8, #1; b.ne slow
 //   adrp x8, sSupports@PAGE; ldrb w0, [x8, sSupports@PAGEOFF]; ret
 static atomic_int state;

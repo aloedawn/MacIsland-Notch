@@ -25,7 +25,7 @@ LIBRARY = str(Path.home() / "Library/MacIsland/island.dylib")
 ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a")
 SUPPORTED_BUILD = SUPPORTED_BUILDS[0]
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"

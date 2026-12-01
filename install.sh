@@ -143,7 +143,7 @@ LIBRARY = str(Path.home() / "Library/MacIsland/island.dylib")
 ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a")
 SUPPORTED_BUILD = SUPPORTED_BUILDS[0]
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
@@ -6750,8 +6750,15 @@ let clockWingSpan: CGFloat = 150
 private let clockOuterMargin: CGFloat = 18
 private let clockControlsWidth: CGFloat = 84
 private let clockStopwatchInnerTrailing: CGFloat = 5
-// BaselineRow.placeSubviews selects centeredBaselineY only when topInset > 0.
-private let clockCenteredBaselineTopInset: CGFloat = 0.01
+// BaselineRow field that decides whether the row stays vertically centered, and
+// the value that keeps it centered.
+// - topInset (through 26C5047e): centeredBaselineY is selected only when > 0.
+// - obstructionHeight (26C5056a): the baseline is pushed down until the label's
+//   cap top clears this height, so zero leaves the centered baseline in place.
+private let clockCenteredBaselineFields: [(name: String, value: CGFloat)] = [
+  ("topInset", 0.01),
+  ("obstructionHeight", 0),
+]
 
 enum ClockActivityKind: Int {
   case timer = 0
@@ -7216,17 +7223,20 @@ private func prepareTimerExpandedPatch<T: View>(
     baselineType = layout.type
   }
   guard String(reflecting: baselineType).contains("ClockAngel.BaselineRow"),
-    let topField = fieldInfo(baselineType, "topInset"), topField.1 == CGFloat.self,
+    let centering = clockCenteredBaselineFields.lazy.compactMap({ candidate in
+      fieldInfo(baselineType, candidate.name).map { (field: $0, value: candidate.value) }
+    }).first, centering.field.1 == CGFloat.self,
     let limitField = fieldInfo(baselineType, "trailingLimit"), limitField.1 == CGFloat.self
   else { return nil }
-  let topOff = baselineOffset + topField.0
+  let centeringOff = baselineOffset + centering.field.0
   let limitOff = baselineOffset + limitField.0
-  guard topOff >= 0, limitOff >= 0,
-    topOff % MemoryLayout<CGFloat>.alignment == 0,
+  guard centeringOff >= 0, limitOff >= 0,
+    centeringOff % MemoryLayout<CGFloat>.alignment == 0,
     limitOff % MemoryLayout<CGFloat>.alignment == 0,
-    max(topOff, limitOff) + MemoryLayout<CGFloat>.size <= bodySize
+    max(centeringOff, limitOff) + MemoryLayout<CGFloat>.size <= bodySize
   else { return nil }
 
+  let centeringValue = centering.value
   return installClockWitnessSlot(viewType, index: index, discriminator: discriminator) {
     native, out in
     guard
@@ -7242,8 +7252,7 @@ private func prepareTimerExpandedPatch<T: View>(
       notchMaxX: geom.notchMaxX, targetWidth: geom.targetWidth, explicitGap: explicitGap)
 
     applyExpandedWingChrome(out, offsets: offsets, minSpacer: wing.minSpacer)
-    out.advanced(by: topOff).assumingMemoryBound(to: CGFloat.self).pointee =
-      clockCenteredBaselineTopInset
+    out.advanced(by: centeringOff).assumingMemoryBound(to: CGFloat.self).pointee = centeringValue
     out.advanced(by: limitOff).assumingMemoryBound(to: CGFloat.self).pointee = wing.rightWingWidth
   }
 }
@@ -7908,7 +7917,7 @@ extern bool mi_is_writable_region(const void *address, size_t bytes);
 // inside Siri AI selects Apple's hardware path without changing global
 // MobileGestalt answers or hooking any method.
 //
-// On 26C5035r and 26C5047e the cached fast path is:
+// On 26C5035r, 26C5047e, and 26C5056a the cached fast path is:
 //   adrp x8, sOnce@PAGE;  ldr x8, [x8, sOnce@PAGEOFF]; cmn x8, #1; b.ne slow
 //   adrp x8, sSupports@PAGE; ldrb w0, [x8, sSupports@PAGEOFF]; ret
 static atomic_int state;
