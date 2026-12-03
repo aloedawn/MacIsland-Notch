@@ -52,9 +52,9 @@ Uses Apple’s hardware Dynamic Island path on displays with a notch while keepi
 
 ## Requirements
 
-- Apple Silicon MacBook with a notch
-- **macOS 27.3 beta, build `26C5035r`, `26C5047e`, or `26C5056a`** (other builds are rejected by default; set `MACISLAND_ALLOW_UNVERIFIED_BUILD=1` to opt in on an unverified build)
-- Xcode / Apple developer tools with arm64e Swift compiler and macOS 27.2 SDK or later
+- Apple Silicon MacBook with a notch (`arm64e` and `arm64e.x1` slices detected automatically)
+- **macOS 27.3 beta, build `26C5035r`, `26C5047e`, or `26C5056a`** (other builds are rejected by default; pass `--allow-unverified` or set `MACISLAND_ALLOW_UNVERIFIED_BUILD=1` to opt in on an unverified build)
+- Xcode / Apple developer tools with `arm64e` / `arm64e.x1` Swift compiler and macOS 27.2 SDK or later
 - SIP debugging disabled (`csrutil enable --without debug` with `sudo DevToolsSecurity -enable` and `_developer` group membership, or `csrutil disable`; `amfi_get_out_of_my_way=0x1` is **not** required)
 
 ## Install
@@ -65,20 +65,21 @@ Run as your normal user (**without `sudo`**):
 curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/install.sh | bash
 ```
 
-The installer builds and signs the patch locally under `~/Library/MacIsland`, backs up existing MacIsland files and the three affected preferences (falling back cleanly under partial SIP when the MenuBar app group container is protected), reloads `MenuBarAgent` (plus any running providers), and registers an event-driven `com.macisland.loader` watcher (`--watch`) to re-patch newly launched providers immediately without restarting the menu bar.
+The installer detects the active `arm64e` / `arm64e.x1` executable slice, builds and signs the patch locally under `~/Library/MacIsland`, backs up existing MacIsland files and the three affected preferences (falling back cleanly under partial SIP when the MenuBar app group container is protected), reloads `MenuBarAgent` (plus pre-warming and patching UI providers), and registers an event-driven `com.macisland.loader` watcher (`--watch`) to re-patch newly launched providers immediately without restarting the menu bar.
 
-To test on an unverified macOS build (relying on runtime structural checks and the loader's 3-per-15-minute reapply cap):
+To test on an unverified macOS build (relying on runtime structural checks and the loader's 3-per-15-minute reapply cap; persisted for both the LaunchAgent and manual `loader.py` runs until reinstalled without it):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/install.sh | MACISLAND_ALLOW_UNVERIFIED_BUILD=1 bash
+curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/install.sh | bash -s -- --allow-unverified
 ```
 
 ## Usage & Removal
 
-Run diagnostics or check loader status and manually reapply provider layouts:
+Run diagnostics (including executable slice, SIP/LLDB, displays, providers, and live scene-audit flags), control scene-audit telemetry, check loader status, or manually reapply provider layouts:
 
 ```bash
 /usr/bin/python3 ~/Library/MacIsland/loader.py --doctor
+/usr/bin/python3 ~/Library/MacIsland/loader.py --audit enable   # or disable / status / clear
 /usr/bin/python3 ~/Library/MacIsland/loader.py --status
 /usr/bin/python3 ~/Library/MacIsland/loader.py --providers-only
 ```

@@ -17,6 +17,7 @@ STATE = BACKUP / 'state.plist'
 DOMAIN = f'gui/{os.getuid()}'
 MENU_SERVICE = f'{DOMAIN}/com.apple.MenuBarAgent'
 ALLOW_UNVERIFIED_ENV = 'MACISLAND_ALLOW_UNVERIFIED_BUILD'
+ALLOW_UNVERIFIED_FILE = ROOT / 'allow-unverified'
 MENUBAR_GROUP_CONTAINER = Path.home() / 'Library/Group Containers/com.apple.MenuBar'
 MENUBAR_GROUP_DOMAIN = str(MENUBAR_GROUP_CONTAINER / 'Library/Preferences/com.apple.MenuBar')
 PREFERENCES = [
@@ -28,7 +29,8 @@ FILES = {'island.dylib': ROOT / 'island.dylib', 'loader.py': ROOT / 'loader.py',
 MUSIC = ROOT / 'notch-music.dylib'
 FILES[MUSIC.name] = MUSIC
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
-                                      'loader-state.json', 'loader-state.json.next')]
+                                      'loader-state.json', 'loader-state.json.next',
+                                      ALLOW_UNVERIFIED_FILE.name)]
 # Fallback interval when LaunchAgent watcher detects missed events.
 CHECK_INTERVAL = 30
 WATCHER_THROTTLE_INTERVAL = 10
@@ -226,6 +228,21 @@ def restore_original(state, stopped_spotlight=False):
             path.unlink(missing_ok=True)
 
 
+def sync_allow_unverified_file(enabled=None):
+    active = allow_unverified_build() if enabled is None else bool(enabled)
+    if active:
+        staged = ALLOW_UNVERIFIED_FILE.with_name(ALLOW_UNVERIFIED_FILE.name + '.notch-next')
+        staged.unlink(missing_ok=True)
+        try:
+            staged.write_text('1\n', encoding='utf-8')
+            staged.chmod(0o600)
+            staged.replace(ALLOW_UNVERIFIED_FILE)
+        finally:
+            staged.unlink(missing_ok=True)
+    else:
+        ALLOW_UNVERIFIED_FILE.unlink(missing_ok=True)
+
+
 def snapshot_current():
     """Copy the currently installed files, so a failed upgrade can return to them."""
     folder = SOURCE / 'previous'
@@ -240,16 +257,18 @@ def snapshot_current():
     preferences = [
         (domain, key, preference(domain, key)) for domain, key, _ in active_preferences()
     ]
-    return snapshot, preferences
+    allow_unverified_existed = path_entry_exists(ALLOW_UNVERIFIED_FILE)
+    return snapshot, preferences, allow_unverified_existed
 
 
 def restore_previous(previous, stopped_spotlight=False):
     """Return to the installation that was working before this upgrade."""
-    snapshot, preferences = previous
+    snapshot, preferences, allow_unverified_existed = previous
     folder = SOURCE / 'previous'
     run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
     stopped_spotlight = _stop_installed_providers(required=False) or stopped_spotlight
     _restore_files_and_preferences(snapshot, folder, preferences)
+    sync_allow_unverified_file(allow_unverified_existed)
     # Clear state recorded by the failed upgrade and synchronously restore the
     # previous loader before enabling its periodic LaunchAgent.
     (ROOT / 'loader-state.json').unlink(missing_ok=True)
@@ -316,6 +335,7 @@ def install():
         replace_file(SOURCE / 'island.dylib', ROOT / 'island.dylib', 0o755)
         replace_file(SOURCE / 'loader.py', ROOT / 'loader.py', 0o644)
         replace_file(SOURCE / MUSIC.name, MUSIC, 0o755)
+        sync_allow_unverified_file()
         for domain, key, value in active_preferences():
             write_preference(domain, key, {'present': True, 'value': value})
         # Apply synchronously first; the island must load. Provider layouts
