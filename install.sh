@@ -825,7 +825,7 @@ def _prepare_spec_safely(spec, provider_lib, lldb, *, launch):
 
 
 def inject(state, *, force_debugger=False, only_unpatched_providers=False, launch_music=True):
-    """Apply the provider layouts (optional) and the island (required).
+    """Apply the island (required), then the provider layouts (optional).
 
     The caller holds loader.lock. Records what was patched in ``state``.
     """
@@ -846,6 +846,15 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
     if pid and is_traced(pid):
         raise RuntimeError("MenuBarAgent is being debugged; leave it unchanged")
 
+    # Restore the island first. At login every provider attach competes with
+    # the rest of the session for CPU, and a slow or failing optional provider
+    # must not hold back the notch itself.
+    if legacy:
+        new_pid = legacy_main(library_path)
+    else:
+        new_pid = debugger_load(SERVICE, library_path.resolve(), lldb)
+    state["menubar"] = process_identity(new_pid)
+
     provider_lib = library_path.with_name("notch-music.dylib")
     for spec in PROVIDERS:
         get_pid = provider_pid_getter(spec)
@@ -856,12 +865,6 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
             launch = launch_music if spec.launch_on_install else False
             patched = _prepare_spec_safely(spec, provider_lib, lldb, launch=launch)
             state[spec.name] = process_identity(patched)
-
-    if legacy:
-        new_pid = legacy_main(library_path)
-    else:
-        new_pid = debugger_load(SERVICE, library_path.resolve(), lldb)
-    state["menubar"] = process_identity(new_pid)
     return new_pid
 
 
