@@ -732,6 +732,36 @@ class ManagerTests(unittest.TestCase):
                 {m.ALLOW_UNVERIFIED_ENV: "1"},
             )
 
+    def test_install_persists_clears_and_rolls_back_allow_unverified_file(self):
+        self.existing_install()
+        m = self.manager
+        with patch.dict(os.environ, {m.ALLOW_UNVERIFIED_ENV: "1"}, clear=False), \
+             patch.object(m.subprocess, "run"), patch("sys.stdout", new=io.StringIO()):
+            m.install()
+        self.assertTrue(m.ALLOW_UNVERIFIED_FILE.is_file())
+        self.assertEqual(m.ALLOW_UNVERIFIED_FILE.stat().st_mode & 0o777, 0o600)
+
+        # Failed upgrade without the flag must restore the prior allow-unverified marker.
+        m.shutil.rmtree(self.source / "previous", ignore_errors=True)
+        def fail_loader(argv, **kwargs):
+            if kwargs.get("check"):
+                raise subprocess.CalledProcessError(1, argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.dict(os.environ, {m.ALLOW_UNVERIFIED_ENV: ""}, clear=False), \
+             patch.object(m.subprocess, "run", side_effect=fail_loader), \
+             patch("sys.stderr", new=io.StringIO()), \
+             self.assertRaises(subprocess.CalledProcessError):
+            m.install()
+        self.assertTrue(m.ALLOW_UNVERIFIED_FILE.is_file())
+
+        # Successful reinstall without the flag clears the marker cleanly.
+        m.shutil.rmtree(self.source / "previous", ignore_errors=True)
+        with patch.dict(os.environ, {m.ALLOW_UNVERIFIED_ENV: ""}, clear=False), \
+             patch.object(m.subprocess, "run"), patch("sys.stdout", new=io.StringIO()):
+            m.install()
+        self.assertFalse(m.ALLOW_UNVERIFIED_FILE.exists())
+
     def test_partial_sip_falls_back_to_menu_bar_agent_preferences(self):
         m = self.manager
         partial_sip = subprocess.CompletedProcess(
@@ -887,6 +917,147 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
         self.assertEqual(payload["displays"], fake_displays)
         self.assertEqual(payload["lldb_probe"], {"ok": True, "detail": "ok"})
         self.assertIn("banner", payload["providers"])
+        self.assertIn("architecture", payload)
+        self.assertIn("scene_audit", payload)
+
+    def test_macho_slices_and_arm64e_x1_detection_and_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            thin_e = root / "island.dylib"
+            thin_x1 = root / "island-x1.dylib"
+            fat = root / "MenuBarAgent"
+            thin_e.write_bytes(loader.struct.pack("<IIII", 0xFEEDFACF, loader.CPU_TYPE_ARM64, 0x80000002, 0))
+            thin_x1.write_bytes(loader.struct.pack("<IIII", 0xFEEDFACF, loader.CPU_TYPE_ARM64, 0x8000000C, 0))
+            fat.write_bytes(
+                loader.struct.pack(">II", 0xCAFEBABE, 2)
+                + loader.struct.pack(">IIIII", loader.CPU_TYPE_ARM64, 0x80000002, 0, 0, 0)
+                + loader.struct.pack(">IIIII", loader.CPU_TYPE_ARM64, 0x8000000C, 0, 0, 0)
+            )
+            self.assertEqual(loader.macho_slices(thin_e), ["arm64e"])
+            self.assertEqual(loader.macho_slices(thin_x1), ["arm64e.x1"])
+            self.assertEqual(loader.macho_slices(fat), ["arm64e", "arm64e.x1"])
+
+            with patch.object(loader.sys, "platform", "darwin"), \
+                 patch.object(
+                     loader.subprocess,
+                     "run",
+                     return_value=subprocess.CompletedProcess([], 0, f"{loader.CPU_TYPE_ARM64} 12\n", ""),
+                 ):
+                detected = loader.detect_executable_arch(str(fat))
+            self.assertEqual(detected["arch"], "arm64e.x1")
+            self.assertTrue(detected["supported"])
+            self.assertEqual(detected["source"], "macho_best_slice")
+
+            with patch.object(loader, "LIBRARY", str(thin_e)):
+                mismatch = loader.installed_library_arches("arm64e.x1")
+            self.assertTrue(mismatch["mismatch"])
+            with patch.object(loader, "LIBRARY", str(thin_x1)):
+                matched = loader.installed_library_arches("arm64e.x1")
+            self.assertFalse(matched["mismatch"])
+
+    def test_inject_prewarms_clock_provider_on_install_only(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            library = Path(scratch) / "island.dylib"
+            library.touch()
+            with patch.object(loader, "LIBRARY", str(library)), \
+                 patch.object(loader, "require_supported_build"), \
+                 patch.object(loader, "amfi_globally_disabled", return_value=False), \
+                 patch.object(loader, "find_lldb", return_value="/test/lldb"), \
+                 patch.object(loader.subprocess, "check_output", return_value="status: disabled"), \
+                 patch.object(loader, "menu_bar_agent_pid", return_value=123), \
+                 patch.object(loader, "is_traced", return_value=False), \
+                 patch.object(loader, "music_pid", return_value=None), \
+                 patch.object(loader, "clock_pid", return_value=None), \
+                 patch.object(loader, "spotlight_pid", return_value=None), \
+                 patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
+                 patch.object(loader, "prepare_music_safely", return_value="77") as prep_music, \
+                 patch.object(loader, "prepare_background_safely", return_value=None) as prep_bg, \
+                 patch.object(loader, "debugger_load", return_value=456):
+                loader.inject({}, launch_music=True)
+            prep_music.assert_called_once()
+            self.assertTrue(prep_music.call_args.kwargs["launch"])
+            bg_launches = {c.args[2]: c.kwargs.get("launch") for c in prep_bg.call_args_list}
+            self.assertEqual(bg_launches, {"clock": True, "spotlight": False, "banner": False})
+
+    def test_scene_audit_summary_and_doctor_report_flagged_clients(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_dir = Path(tmp)
+            flag = loader.set_scene_audit_enabled(True, audit_dir=audit_dir)
+            self.assertTrue(flag.is_file())
+            starved = {
+                "event": "scene_settings",
+                "family": "elementView",
+                "client": "com.apple.VoiceMemos",
+                "elementKind": "voicememos",
+                "layoutMode": "expanded",
+                "notch": {"w": 220.0, "h": 38.0},
+                "viewport": {"w": 360.0, "h": 140.0},
+                "native": {"min": {"w": 260.0, "h": 80.0}, "max": {"w": 380.0, "h": 220.0}},
+                "policy": {"extendsBelow": True, "intersects": True, "shortHeight": 0.0},
+                "patched": {
+                    "min": {"w": 360.0, "h": 114.0},
+                    "max": {"w": 480.0, "h": 254.0},
+                    "margins": {"top": 46.0, "leading": 12.0, "bottom": 12.0, "trailing": 12.0},
+                    "canonicalObstructionRect": {"x": 69.0, "y": 0.0, "w": 222.0, "h": 40.0},
+                },
+            }
+            (audit_dir / loader.AUDIT_LOG_NAME).write_text(
+                loader.json.dumps(starved) + "\n", encoding="utf-8"
+            )
+            summary = loader.summarize_scene_audit(audit_dir=audit_dir)
+            self.assertTrue(summary["enabled"])
+            self.assertEqual(summary["clients_seen"], ["com.apple.VoiceMemos"])
+            self.assertEqual(len(summary["flagged_scenes"]), 1)
+            self.assertIn("MIN_WING_STARVED", summary["flagged_scenes"][0]["flags"])
+
+            with patch.object(loader, "scene_audit_dir", return_value=audit_dir), \
+                 patch.object(loader, "current_build", return_value=loader.SUPPORTED_BUILDS[-1]), \
+                 patch.object(loader, "parse_sip_status", return_value={"mode": "disabled", "allows_debugging": True, "filesystem_protected": False, "raw": ""}), \
+                 patch.object(loader, "amfi_globally_disabled", return_value=False), \
+                 patch.object(loader, "check_debug_access", return_value={"dev_tools_enabled": True, "developer_group": True, "ready": True}), \
+                 patch.object(loader, "find_lldb", return_value="/test/lldb"), \
+                 patch.object(loader, "probe_lldb_attach", return_value=(True, "ok")), \
+                 patch.object(loader, "detect_executable_arch", return_value={"arch": "arm64e", "supported": True, "cpu_subtype": 2, "available_slices": ["arm64e", "arm64e.x1"], "source": "macho_best_slice"}), \
+                 patch.object(loader, "installed_library_arches", return_value={"island": ["arm64e"], "provider": ["arm64e"], "mismatch": False}), \
+                 patch.object(loader, "detect_displays", return_value=[]), \
+                 patch.object(loader, "menu_bar_agent_pid", return_value=None), \
+                 patch.object(loader, "music_pid", return_value=None), \
+                 patch.object(loader, "clock_pid", return_value=None), \
+                 patch.object(loader, "spotlight_pid", return_value=None), \
+                 patch.object(loader, "banner_pid", return_value=None), \
+                 patch("sys.stdout", new=io.StringIO()) as out:
+                loader.print_doctor()
+            text = out.getvalue()
+            self.assertIn("Executable slice: arm64e (available: arm64e, arm64e.x1", text)
+            self.assertIn("Flagged scene: com.apple.VoiceMemos [expanded_platter] -> MIN_WING_STARVED", text)
+
+            loader.clear_scene_audit(audit_dir=audit_dir)
+            loader.set_scene_audit_enabled(False, audit_dir=audit_dir)
+            self.assertFalse(flag.exists())
+            self.assertFalse((audit_dir / loader.AUDIT_LOG_NAME).exists())
+
+    def test_persisted_allow_unverified_file_honored_and_overridden_by_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            library = Path(tmp) / "island.dylib"
+            library.touch()
+            marker = library.with_name(loader.ALLOW_UNVERIFIED_FILE_NAME)
+            marker.write_text("1\n", encoding="utf-8")
+            marker.chmod(0o600)
+            clean_env = {k: v for k, v in os.environ.items() if k != loader.ALLOW_UNVERIFIED_ENV}
+            with patch.object(loader, "LIBRARY", str(library)), \
+                 patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(loader.unverified_build_source(), "persisted")
+                self.assertTrue(loader.allow_unverified_build())
+                self.assertIn("persisted install setting", loader.format_unverified_status())
+            with patch.object(loader, "LIBRARY", str(library)), \
+                 patch.dict(os.environ, {loader.ALLOW_UNVERIFIED_ENV: "0"}, clear=False):
+                self.assertIsNone(loader.unverified_build_source())
+                self.assertFalse(loader.allow_unverified_build())
+            marker.chmod(0o666)
+            with patch.object(loader, "LIBRARY", str(library)), \
+                 patch.dict(os.environ, clean_env, clear=True):
+                self.assertFalse(loader.allow_unverified_build())
 
     def test_watch_parses_frontboard_events_and_debounces(self):
         self.assertEqual(
