@@ -113,7 +113,8 @@ static inline MacIslandNativeMaskObserver *MacIslandObserverMergeInput(MacIsland
 __attribute__((visibility("hidden"))) MacIslandNativeMaskObserver *MacIslandModelMaskObserver(CALayer *layer);
 
 // Geometry & layer inspection helpers (mask-geometry.m)
-__attribute__((visibility("hidden"))) CGPathRef MacIslandNotchMaskPathAtTop(CGSize size, CGFloat top, BOOL outwardShoulders, CGFloat scaleY);
+__attribute__((visibility("hidden"))) CGPathRef MacIslandNotchMaskPathAtTop(CGSize size, CGFloat top, BOOL outwardShoulders, CGFloat scaleY,
+                                                                                CGFloat flare, CGFloat cornerReach);
 __attribute__((visibility("hidden"))) BOOL MacIslandIsOpaqueBlack(CGColorRef color);
 __attribute__((visibility("hidden"))) void MacIslandUpdateScreenGeometry(void);
 __attribute__((visibility("hidden"))) NSDictionary *MacIslandScreenLayoutForLayer(CALayer *layer);

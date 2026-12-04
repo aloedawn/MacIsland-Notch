@@ -2273,8 +2273,29 @@ if [[ "$MODE" != --uninstall ]]; then
 __attribute__((visibility("hidden"))) bool MacIslandIsMenuBarAgent(void);
 __attribute__((visibility("hidden"))) BOOL MacIslandShortHostAvailable(void);
 
-// The upper shoulder joins the bezel outside the native content area.
+// The upper shoulder joins the bezel outside the native content area. This is
+// the nominal width used for content margins and for screens without measured
+// hardware geometry; the mask itself follows MacIslandNotchHardwareShape below.
 static const CGFloat MacIslandNotchFlare = 6;
+// Apple's continuous ("squircle") corner, as CALayer cornerCurve = continuous
+// draws it, reaches this many radii along each of its two edges.
+static const CGFloat MacIslandContinuousCornerExtent = 1.528665;
+
+// The camera housing's own outline, as continuous-corner radii in native panel
+// pixels, fitted to Apple's MacBook Pro bezel art (Apple Design Resources):
+// the fillet where the top edge turns down into the housing, and the housing's
+// lower corners. Panel pixels hold in every scaled display mode.
+typedef struct {
+    CGFloat fillet;
+    CGFloat corner;
+} MacIslandNotchHardwareShape;
+
+static inline MacIslandNotchHardwareShape MacIslandNotchShapeForPanel(size_t pixelsWide, size_t pixelsHigh) {
+    // 16-inch MacBook Pro, 3456 x 2234.
+    if (pixelsWide == 3456 && pixelsHigh == 2234) return (MacIslandNotchHardwareShape){9.75, 20.5};
+    // 14-inch MacBook Pro, 3024 x 1964, and unmeasured notched panels.
+    return (MacIslandNotchHardwareShape){9.25, 20.5};
+}
 // Room for the full-height digits drawn above the short activity's controls.
 static const CGFloat MacIslandShortContentClearance = 14;
 // Keep room for native controls even before the Clock UI provider is patched.
@@ -2613,7 +2634,8 @@ static inline MacIslandNativeMaskObserver *MacIslandObserverMergeInput(MacIsland
 __attribute__((visibility("hidden"))) MacIslandNativeMaskObserver *MacIslandModelMaskObserver(CALayer *layer);
 
 // Geometry & layer inspection helpers (mask-geometry.m)
-__attribute__((visibility("hidden"))) CGPathRef MacIslandNotchMaskPathAtTop(CGSize size, CGFloat top, BOOL outwardShoulders, CGFloat scaleY);
+__attribute__((visibility("hidden"))) CGPathRef MacIslandNotchMaskPathAtTop(CGSize size, CGFloat top, BOOL outwardShoulders, CGFloat scaleY,
+                                                                                CGFloat flare, CGFloat cornerReach);
 __attribute__((visibility("hidden"))) BOOL MacIslandIsOpaqueBlack(CGColorRef color);
 __attribute__((visibility("hidden"))) void MacIslandUpdateScreenGeometry(void);
 __attribute__((visibility("hidden"))) NSDictionary *MacIslandScreenLayoutForLayer(CALayer *layer);
@@ -4470,31 +4492,65 @@ MACISLAND_SHORT_HOST_M
 }
 @end
 
-CGPathRef MacIslandNotchMaskPathAtTop(CGSize size, CGFloat top, BOOL outwardShoulders, CGFloat scaleY) {
-    CGFloat flare = MIN(MacIslandNotchFlare, MIN(size.width / 4, size.height / 3));
-    CGFloat bottom = MIN(14, size.height / 2);
+// The three cubic Béziers of a continuous corner, in radii. A point (u, v) is
+// u along the edge the corner comes from and v along the edge it goes to, both
+// measured from the corner's vertex; the curve runs from (extent, 0) to
+// (0, extent). These are the segments SwiftUI's RoundedRectangle(style:
+// .continuous) emits.
+static const CGFloat MacIslandContinuousCorner[3][3][2] = {
+    {{1.088490, 0}, {0.868407, 0}, {0.631494, 0.074911}},
+    {{0.372824, 0.169060}, {0.169060, 0.372824}, {0.074911, 0.631494}},
+    {{0, 0.868407}, {0, 1.088490}, {0, MacIslandContinuousCornerExtent}},
+};
+
+// Adds a continuous corner at `vertex`, from the point `fromReach` along
+// `from` to the point `toReach` along `to` (unit axis directions). The path
+// must already stand at the start point.
+static void addContinuousCorner(CGMutablePathRef path, CGPoint vertex, CGVector from, CGFloat fromReach,
+                                CGVector to, CGFloat toReach) {
+    CGFloat fromRadius = fromReach / MacIslandContinuousCornerExtent;
+    CGFloat toRadius = toReach / MacIslandContinuousCornerExtent;
+    CGPoint p[3];
+    for (int segment = 0; segment < 3; segment++) {
+        for (int i = 0; i < 3; i++) {
+            CGFloat u = MacIslandContinuousCorner[segment][i][0] * fromRadius;
+            CGFloat v = MacIslandContinuousCorner[segment][i][1] * toRadius;
+            p[i] = CGPointMake(vertex.x + u * from.dx + v * to.dx, vertex.y + u * from.dy + v * to.dy);
+        }
+        CGPathAddCurveToPoint(path, NULL, p[0].x, p[0].y, p[1].x, p[1].y, p[2].x, p[2].y);
+    }
+}
+
+// `flare` is how far the upper fillet reaches outside the native body, and
+// `cornerReach` how far each lower corner reaches along its edges, both in
+// points; MacIslandScreenGeometry derives them from the panel's housing.
+CGPathRef MacIslandNotchMaskPathAtTop(CGSize size, CGFloat top, BOOL outwardShoulders, CGFloat scaleY,
+                                      CGFloat flare, CGFloat cornerReach) {
     CGFloat width = size.width;
     CGFloat height = size.height;
-    CGFloat k = 0.5522847498307936;
+    flare = MIN(MAX(flare, 0), MIN(width / 4, height / 3));
+    CGFloat bottom = MIN(MAX(cornerReach, 0), MIN(height / 2, (width - 2 * flare) / 2));
     CGMutablePathRef path = CGPathCreateMutable();
     CGFloat shoulder = outwardShoulders ? flare : 0;
+    // Native springs scale the body vertically; keep the fillet's physical height.
     CGFloat shoulderY = MIN(shoulder / MAX(scaleY, 0.001), height / 3);
     top = MIN(MAX(top, 0), MAX(height - shoulderY - bottom, 0));
     CGFloat left = flare - shoulder, right = width - left;
     CGPathMoveToPoint(path, NULL, left, 0);
     CGPathAddLineToPoint(path, NULL, right, 0);
     CGPathAddLineToPoint(path, NULL, right, top);
-    CGPathAddCurveToPoint(path, NULL, right - k * shoulder, top,
-                         width - flare, top + (1 - k) * shoulderY, width - flare, top + shoulderY);
+    // Right fillet: from the bezel's top edge down into the housing's side.
+    addContinuousCorner(path, CGPointMake(width - flare, top), (CGVector){1, 0}, shoulder,
+                        (CGVector){0, 1}, shoulderY);
     CGPathAddLineToPoint(path, NULL, width - flare, height - bottom);
-    CGPathAddCurveToPoint(path, NULL, width - flare, height - bottom + k * bottom,
-                         width - flare - bottom + k * bottom, height,
-                         width - flare - bottom, height);
+    addContinuousCorner(path, CGPointMake(width - flare, height), (CGVector){0, -1}, bottom,
+                        (CGVector){-1, 0}, bottom);
     CGPathAddLineToPoint(path, NULL, flare + bottom, height);
-    CGPathAddCurveToPoint(path, NULL, flare + bottom - k * bottom, height,
-                         flare, height - bottom + k * bottom, flare, height - bottom);
+    addContinuousCorner(path, CGPointMake(flare, height), (CGVector){1, 0}, bottom,
+                        (CGVector){0, -1}, bottom);
     CGPathAddLineToPoint(path, NULL, flare, top + shoulderY);
-    CGPathAddCurveToPoint(path, NULL, flare, top + (1 - k) * shoulderY, left + k * shoulder, top, left, top);
+    addContinuousCorner(path, CGPointMake(flare, top), (CGVector){0, 1}, shoulderY,
+                        (CGVector){-1, 0}, shoulder);
     CGPathCloseSubpath(path);
     return path;
 }
@@ -4509,26 +4565,31 @@ BOOL MacIslandIsOpaqueBlack(CGColorRef color) {
     return YES;
 }
 
+// The panel's native pixel size, from the display mode flagged native (the
+// current mode's pixel size is its backing store, not the panel).
+static CGSize nativePanelPixels(NSScreen *screen) {
+    CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    if (!display) return CGSizeZero;
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)
+        @{(__bridge id)kCGDisplayShowDuplicateLowResolutionModes: @YES});
+    size_t native = 0, nativeHigh = 0, widest = 0, widestHigh = 0;
+    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        size_t pixels = CGDisplayModeGetPixelWidth(mode);
+        if (pixels > widest) widest = pixels, widestHigh = CGDisplayModeGetPixelHeight(mode);
+        if ((CGDisplayModeGetIOFlags(mode) & 0x02000000) && pixels > native)
+            native = pixels, nativeHigh = CGDisplayModeGetPixelHeight(mode);
+    }
+    if (modes) CFRelease(modes);
+    return native ? CGSizeMake(native, nativeHigh) : CGSizeMake(widest, widestHigh);
+}
+
 // Scaled display modes do not map points onto whole panel pixels. On a
 // 3024-pixel panel shown as 1800 points, the 38-point safe area covers 63.84
 // physical rows while the camera housing covers 64, leaving a faint partial
 // row under the island. Return the extra points needed to reach that row.
-static CGFloat panelBottomSnap(NSScreen *screen, CGFloat height) {
-    CGDirectDisplayID display = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
-    CGFloat width = screen.frame.size.width;
-    if (!display || width <= 0 || height <= 0) return 0;
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)
-        @{(__bridge id)kCGDisplayShowDuplicateLowResolutionModes: @YES});
-    size_t native = 0, widest = 0;
-    for (CFIndex i = 0; modes && i < CFArrayGetCount(modes); i++) {
-        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        size_t pixels = CGDisplayModeGetPixelWidth(mode);
-        widest = MAX(widest, pixels);
-        if (CGDisplayModeGetIOFlags(mode) & 0x02000000) native = MAX(native, pixels);
-    }
-    if (modes) CFRelease(modes);
-    CGFloat scale = (CGFloat)(native ?: widest) / width;
-    if (!isfinite(scale) || scale <= 0) return 0;
+static CGFloat panelBottomSnap(CGFloat scale, CGFloat height) {
+    if (!isfinite(scale) || scale <= 0 || height <= 0) return 0;
     CGFloat rows = height * scale;
     CGFloat snap = ceil(rows - 0.01) / scale - height;
     return snap > 0.001 && snap < 1 / scale ? snap : 0;
@@ -4539,12 +4600,20 @@ void MacIslandUpdateScreenGeometry(void) {
     for (NSScreen *screen in NSScreen.screens) {
         NSRect cutout = NSZeroRect;
         if (!MacIslandScreenNotchCutout(screen, &cutout)) continue;
+        CGSize panel = nativePanelPixels(screen);
+        CGFloat width = screen.frame.size.width;
+        // Panel pixels per point: 2 in the default mode, 1.68 at 1800 points on 3024 pixels.
+        CGFloat panelScale = width > 0 ? panel.width / width : 0;
+        CGFloat scale = panelScale > 0 ? panelScale : MAX(screen.backingScaleFactor, 1);
+        MacIslandNotchHardwareShape shape = MacIslandNotchShapeForPanel((size_t)panel.width, (size_t)panel.height);
         [layouts addObject:@{@"size": [NSValue valueWithSize:screen.frame.size],
                             @"height": @(cutout.size.height),
                             @"left": @(NSMinX(cutout) - NSMinX(screen.frame)),
                             @"right": @(NSMaxX(cutout) - NSMinX(screen.frame)),
                             @"pixel": @(1 / MAX(screen.backingScaleFactor, 1)),
-                            @"bottomSnap": @(panelBottomSnap(screen, cutout.size.height))}];
+                            @"bottomSnap": @(panelBottomSnap(panelScale, cutout.size.height)),
+                            @"fillet": @(shape.fillet * MacIslandContinuousCornerExtent / scale),
+                            @"corner": @(shape.corner * MacIslandContinuousCornerExtent / scale)}];
     }
     [MacIslandScreenGeometry shared].layouts = layouts;
 }
@@ -5424,7 +5493,9 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
                     if (MacIslandIsNativeUnionFill(source) || (nativeTop > 0 && fabs(nativeTop - pixel) < 0.05)) inset = pixel;
                 }
             }
-            CGFloat flare = MacIslandNotchFlare;
+            // The shoulder follows the panel's own housing fillet.
+            NSNumber *fillet = MacIslandScreenLayoutForLayer(source)[@"fillet"];
+            CGFloat flare = fillet ? fillet.doubleValue : MacIslandNotchFlare;
             // Reach the camera housing's last physical row in scaled modes.
             CGFloat bottom = MacIslandNativeSceneEdgeCompensation(source) +
                              [MacIslandScreenLayoutForLayer(source)[@"bottomSnap"] doubleValue];
@@ -5540,7 +5611,10 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
                     maskLayer.position = origin;
                     maskLayer.contentsScale = MAX(source.contentsScale, 2);
                     BOOL peerOwnsShoulder = hasOpaqueContourPeer(self);
-                    CGPathRef path = MacIslandNotchMaskPathAtTop(size, top, !peerOwnsShoulder, scaleY);
+                    NSNumber *corner = MacIslandScreenLayoutForLayer(source)[@"corner"];
+                    CGPathRef path = MacIslandNotchMaskPathAtTop(
+                        size, top, !peerOwnsShoulder, scaleY, MacIslandObserverPaintExtensions(self).horizontalFlare,
+                        corner ? corner.doubleValue : 14);
                     maskLayer.path = path;
                     CGPathRelease(path);
                     [CATransaction commit];

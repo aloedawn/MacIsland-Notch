@@ -6,8 +6,29 @@
 __attribute__((visibility("hidden"))) bool MacIslandIsMenuBarAgent(void);
 __attribute__((visibility("hidden"))) BOOL MacIslandShortHostAvailable(void);
 
-// The upper shoulder joins the bezel outside the native content area.
+// The upper shoulder joins the bezel outside the native content area. This is
+// the nominal width used for content margins and for screens without measured
+// hardware geometry; the mask itself follows MacIslandNotchHardwareShape below.
 static const CGFloat MacIslandNotchFlare = 6;
+// Apple's continuous ("squircle") corner, as CALayer cornerCurve = continuous
+// draws it, reaches this many radii along each of its two edges.
+static const CGFloat MacIslandContinuousCornerExtent = 1.528665;
+
+// The camera housing's own outline, as continuous-corner radii in native panel
+// pixels, fitted to Apple's MacBook Pro bezel art (Apple Design Resources):
+// the fillet where the top edge turns down into the housing, and the housing's
+// lower corners. Panel pixels hold in every scaled display mode.
+typedef struct {
+    CGFloat fillet;
+    CGFloat corner;
+} MacIslandNotchHardwareShape;
+
+static inline MacIslandNotchHardwareShape MacIslandNotchShapeForPanel(size_t pixelsWide, size_t pixelsHigh) {
+    // 16-inch MacBook Pro, 3456 x 2234.
+    if (pixelsWide == 3456 && pixelsHigh == 2234) return (MacIslandNotchHardwareShape){9.75, 20.5};
+    // 14-inch MacBook Pro, 3024 x 1964, and unmeasured notched panels.
+    return (MacIslandNotchHardwareShape){9.25, 20.5};
+}
 // Room for the full-height digits drawn above the short activity's controls.
 static const CGFloat MacIslandShortContentClearance = 14;
 // Keep room for native controls even before the Clock UI provider is patched.
