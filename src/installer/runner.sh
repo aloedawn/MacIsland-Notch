@@ -95,6 +95,8 @@ if [[ "$MODE" != --uninstall ]]; then
 
   # @EMBED src/island/top-hit.m top-hit.m MACISLAND_TOP_HIT_M
 
+  # @EMBED src/island/bubble.m bubble.m MACISLAND_BUBBLE_M
+
   # @EMBED src/providers/provider-abi.c provider-abi.c MACISLAND_PROVIDER_ABI_C
 
   # @EMBED src/providers/provider-body.S provider-body.S MACISLAND_PROVIDER_BODY_S
@@ -123,7 +125,7 @@ if [[ "$MODE" != --uninstall ]]; then
     -o "$SCRATCH/island.dylib" \
     "$SCRATCH/island.c" "$SCRATCH/notch.m" "$SCRATCH/scene-audit.m" \
     "$SCRATCH/activity-metrics.m" "$SCRATCH/safearea.m" "$SCRATCH/short-host.m" \
-    "$SCRATCH/mask-geometry.m" "$SCRATCH/mask-modifiers.m" "$SCRATCH/mask.m" "$SCRATCH/top-hit.m" \
+    "$SCRATCH/mask-geometry.m" "$SCRATCH/mask-modifiers.m" "$SCRATCH/mask.m" "$SCRATCH/top-hit.m" "$SCRATCH/bubble.m" \
     -framework AppKit -framework QuartzCore -F/System/Library/PrivateFrameworks \
     -framework CoreUtils -undefined dynamic_lookup
   /usr/bin/codesign -f -s - "$SCRATCH/island.dylib"

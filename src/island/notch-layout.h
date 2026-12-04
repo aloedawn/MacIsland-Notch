@@ -43,6 +43,9 @@ static const CGFloat MacIslandAirDropObstructionClearance = 16;
 // screencaptureui places elapsed time and its square StopButton on opposite sides of the
 // camera cutout; 100pt per wing gives each side room without inflating expanded height.
 static const CGFloat MacIslandScreenRecordingWingSpan = 200;
+// Diameter of the detached circular bubble during dual-activity mitosis.
+// Native is the full pill height (38pt on a 14/16-inch MacBook Pro).
+static const CGFloat MacIslandDetachedBubbleDiameter = 32;
 // MenuBarAgent's CenterHUD clamps expanded hosted/element containers to 408pt
 // (Settings.hostedSceneMetrics.maximumContentWidth) unless overridden. Apple's stock
 // 59pt pill leaves a 349pt total wing budget (408 - 59) across both sides of the notch.
