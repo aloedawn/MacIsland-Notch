@@ -883,6 +883,94 @@ int main(void) {
         [stdDefaults removeVolatileDomainForName:NSRegistrationDomain];
         if (cleanReg.count > 0) [stdDefaults setVolatileDomain:cleanReg forName:NSRegistrationDomain];
 
+        // 10. Scale matrix: 14"/16" MacBook Pro scaled modes. The camera housing is ~370x64 panel
+        // pixels on both 254ppi panels, so the notch spans ~140pt (1147/1312 modes) to ~251pt
+        // (14" 2056 mode). Every notch-relative layout must track the measured cutout width.
+        struct { CGFloat w, h, notch, inset; } scaleModes[] = {
+            {1147, 745, 140, 24}, {1352, 878, 165, 28}, {1496, 967, 160, 27}, {1512, 982, 185, 32},
+            {1728, 1117, 185, 32}, {1800, 1169, 220, 38}, {2056, 1329, 220, 38}, {2056, 1329, 251, 43},
+        };
+        size_t scaleCount = sizeof(scaleModes) / sizeof(scaleModes[0]);
+        for (size_t i = 0; i < scaleCount; i++) {
+            CGFloat W = scaleModes[i].w, H = scaleModes[i].h, n = scaleModes[i].notch, h = scaleModes[i].inset;
+            uint32_t displayID = 500 + (uint32_t)i;
+            TestFakeScreen *scaled = [TestFakeScreen new];
+            scaled.frame = NSMakeRect(0, 0, W, H);
+            scaled.safeAreaInsets = NSEdgeInsetsMake(h, 0, 0, 0);
+            scaled.auxLeft = [NSValue valueWithRect:NSMakeRect(0, H - h, (W - n) / 2, h)];
+            scaled.auxRight = [NSValue valueWithRect:NSMakeRect((W + n) / 2, H - h, (W - n) / 2, h)];
+            scaled.deviceDescription = @{@"NSScreenNumber": @(displayID)};
+            fakeScreens = @[scaled, external];
+            CGFloat expectedMax = MAX(n + MacIslandStockMaxWidthWingSpan, 408.0);
+            if (fabs(MacIslandScreenExpandedMaxWidth((NSScreen *)scaled) - expectedMax) > 0.001) {
+                fprintf(stderr, "scale %.0fpt notch @%.0f: expanded max %.1f != %.1f\n",
+                        n, W, MacIslandScreenExpandedMaxWidth((NSScreen *)scaled), expectedMax);
+                return 1;
+            }
+
+            // ClockAngel timer: floor tracks notch + 164, ceiling notch + 349, and the Clock
+            // provider's canonical + 2 * 150pt wings must fit under that ceiling.
+            NSObject<MacIslandTestSettings> *clock = [mutableClass new];
+            [clock setClientIdentifier:@"com.apple.ClockAngel"];
+            [clock setElementKindIdentifier:[@"\"timer\"" dataUsingEncoding:NSUTF8StringEncoding]];
+            [clock setIntegratedLayoutMode:@3];
+            [clock setDisplayConfiguration:displayConfigWithID(displayID)];
+            [clock setElementViewLayoutMargins:nativeMargins];
+            [clock setElementViewMinimumSize:[NSValue valueWithSize:NSMakeSize(260, h)]];
+            [clock setElementViewMaximumSize:[NSValue valueWithSize:NSMakeSize(260, 94)]];
+            [clock setIntegratedObstructionRectCoordinateSpace:nativeSpace];
+            [clock setIntegratedObstructionRect:[NSValue valueWithRect:NSMakeRect((260 - n) / 2, 0, n, h)]];
+            NSSize clockMin = [[clock elementViewMinimumSize] sizeValue];
+            NSSize clockMax = [[clock elementViewMaximumSize] sizeValue];
+            CGFloat clockCanonical = [[clock integratedObstructionRect] rectValue].size.width;
+            if (fabs(clockMin.width - (n + 164)) > 0.001 || fabs(clockMax.width - expectedMax) > 0.001 ||
+                clockCanonical + 2 * 150 > clockMax.width + 0.001) {
+                fprintf(stderr, "scale %.0fpt notch @%.0f: clock min=%.1f max=%.1f canonical=%.1f\n",
+                        n, W, clockMin.width, clockMax.width, clockCanonical);
+                return 1;
+            }
+
+            // Screen Recording keeps 100pt per wing on every notch size.
+            NSObject<MacIslandTestSettings> *sr = [mutableClass new];
+            [sr setClientIdentifier:@"com.apple.screencaptureui"];
+            [sr setElementKindIdentifier:[@"\"ScreenRecordingActivityAttributes\"" dataUsingEncoding:NSUTF8StringEncoding]];
+            [sr setIntegratedLayoutMode:@3];
+            [sr setDisplayConfiguration:displayConfigWithID(displayID)];
+            [sr setElementViewLayoutMargins:srMargins];
+            [sr setElementViewMinimumSize:srMinValue];
+            [sr setElementViewMaximumSize:srMaxValue];
+            [sr setIntegratedObstructionRectCoordinateSpace:srSpace];
+            [sr setIntegratedObstructionRect:[NSValue valueWithRect:NSMakeRect((260 - n) / 2, 0, n, h)]];
+            NSSize srMin = [[sr elementViewMinimumSize] sizeValue];
+            if (fabs(srMin.width - (n + MacIslandScreenRecordingWingSpan)) > 0.001) {
+                fprintf(stderr, "scale %.0fpt notch @%.0f: screen recording min=%.1f\n", n, W, srMin.width);
+                return 1;
+            }
+
+            // ControlCenter battery banners keep Apple's fixed 220x50 / 300x60 stock sizes
+            // (assumed notch-independent) and widen to notch + 162 / notch + 242; the 309pt
+            // Volume/Brightness HUD stays untouched.
+            struct { CGFloat w, h, expected; } banners[] = {
+                {220, 50, MIN(n + 162, W)}, {300, 60, MIN(n + 242, W)}, {309, 60, 309},
+            };
+            for (size_t b = 0; b < 3; b++) {
+                NSObject<MacIslandTestSettings> *cc = [mutableClass new];
+                [cc setClientIdentifier:@"com.apple.controlcenter"];
+                [cc setDisplayConfiguration:displayConfigWithID(displayID)];
+                [cc setHostedLayoutMargins:ccMargins];
+                [cc setHostedMinimumSize:[NSValue valueWithSize:NSMakeSize(banners[b].w, banners[b].h)]];
+                [cc setHostedMaximumSize:[NSValue valueWithSize:NSMakeSize(banners[b].w, banners[b].h)]];
+                [cc setHostedIntegratedObstructionRect:[NSValue valueWithRect:NSMakeRect((banners[b].w - n) / 2, 0, n, h)]];
+                CGFloat got = [[cc hostedMinimumSize] sizeValue].width;
+                if (fabs(got - banners[b].expected) > 0.001) {
+                    fprintf(stderr, "scale %.0fpt notch @%.0f: banner %.0fx%.0f min=%.1f expected %.1f\n",
+                            n, W, banners[b].w, banners[b].h, got, banners[b].expected);
+                    return 1;
+                }
+            }
+        }
+        printf("scale_matrix=ok cases=%zu\n", scaleCount);
+
         printf("safearea=ok canonical=(%.1f,%.1f,%.0fx%.0f) activity_expanded=%.0f@%.1fx max_content_220=569 restored_corners=nil\n",
                publishedObs.origin.x, publishedObs.origin.y, publishedObs.size.width, publishedObs.size.height,
                [[patchedExp widthRequest] maximum], [patchedExp scaleFactor]);

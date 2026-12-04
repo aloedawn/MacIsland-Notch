@@ -119,18 +119,28 @@ private func detectBatteryBannerStyle(fromController controller: AnyObject) -> B
   return nil
 }
 
-private func activeMainDisplayNotch() -> (width: CGFloat, centeredDisplayWidth: CGFloat)? {
-  guard let main = NSScreen.main,
-    main.safeAreaInsets.top > 0,
-    let left = main.auxiliaryTopLeftArea,
-    let right = main.auxiliaryTopRightArea
+private func screenNotch(_ screen: NSScreen) -> (width: CGFloat, centeredDisplayWidth: CGFloat)? {
+  guard screen.safeAreaInsets.top > 0,
+    let left = screen.auxiliaryTopLeftArea,
+    let right = screen.auxiliaryTopRightArea
   else { return nil }
   let width = right.minX - left.maxX
   guard width > 0 else { return nil }
   let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - main.frame.minX, main.frame.maxX - mid)
+  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
   guard centeredWidth > 0 else { return nil }
   return (width, centeredWidth)
+}
+
+// Battery banners only appear around the built-in notch, so measure the notched
+// screen rather than NSScreen.main, which follows keyboard focus and is often an
+// external display.
+private func activeMainDisplayNotch() -> (width: CGFloat, centeredDisplayWidth: CGFloat)? {
+  if let main = NSScreen.main, let notch = screenNotch(main) { return notch }
+  for screen in NSScreen.screens {
+    if let notch = screenNotch(screen) { return notch }
+  }
+  return nil
 }
 
 private func readViewAsAny(_ ptr: UnsafeRawPointer, type: Any.Type) -> Any? {
