@@ -21,7 +21,7 @@ Stages (each one writes into the same report; any FAIL stops the verdict at FAIL
     python3 scripts/validate_build.py --apply-support # after PASS: edit allowlist, README,
                                                       # rebuild install.sh (no commit, no push)
 
-Output: validation/<build>/report.json and report.md, plus validation/<build>/fingerprint.json.
+Output: tests/validation/<build>/report.json and report.md, plus tests/validation/<build>/fingerprint.json.
 Lines marked GUESS are assumptions that need Dawn's confirmation.
 """
 
@@ -39,7 +39,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 LOADER_SRC = ROOT / "src/loader/loader.py"
-VALIDATION_DIR = ROOT / "validation"
+VALIDATION_DIR = ROOT / "tests/validation"
 CANDIDATE_ENV = "MACISLAND_CANDIDATE_BUILD"
 
 # GUESS: these are the scenarios that exercised every hook in past manual checks.
@@ -333,7 +333,7 @@ def apply_support(build: str) -> None:
     print("rebuilt install.sh")
     print("\nSuggested commit message:\n")
     print(f"Support macOS 27.3 beta build {build}\n")
-    print(f"Validated by scripts/validate_build.py (validation/{build}/report.md):")
+    print(f"Validated by scripts/validate_build.py (tests/validation/{build}/report.md):")
     print("preflight, full test suite with real-framework tests, live install and scene audit passed.")
     print("\nReminder: reinstall without --allow-unverified so the persisted opt-in is cleared.")
 
