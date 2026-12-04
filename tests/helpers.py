@@ -1,6 +1,7 @@
 """Shared test helpers for build gates, loader loading, and SDK discovery."""
 
 from pathlib import Path
+import os
 import subprocess
 import sys
 import types
@@ -10,10 +11,17 @@ ROOT = Path(__file__).resolve().parents[1]
 LOADER_PATH = ROOT / "src/loader/loader.py"
 
 
+# scripts/validate_build.py sets this so the real-framework tests run on a
+# candidate beta build instead of skipping behind the allowlist.
+CANDIDATE_BUILD = os.environ.get("MACISLAND_CANDIDATE_BUILD", "").strip()
+
+
 def load_loader_module():
     module = types.ModuleType("embedded_loader")
     source = LOADER_PATH.read_text(encoding="utf-8")
     exec(compile(source, str(LOADER_PATH), "exec"), module.__dict__)
+    if CANDIDATE_BUILD and CANDIDATE_BUILD not in module.SUPPORTED_BUILDS:
+        module.SUPPORTED_BUILDS = (*module.SUPPORTED_BUILDS, CANDIDATE_BUILD)
     return module
 
 
