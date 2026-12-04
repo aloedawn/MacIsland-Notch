@@ -165,7 +165,6 @@ ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
 SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a")
-SUPPORTED_BUILD = SUPPORTED_BUILDS[0]
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
@@ -184,7 +183,6 @@ AIRDROP_OBSTRUCTION_CLEARANCE = 16.0
 # Readiness is read through a fresh debugger attachment. Wait progressively,
 # rather than attaching repeatedly while the provider's main queue is busy.
 PROVIDER_READY_DELAYS = (0.15, 0.35, 0.75, 1.5, 2.5)
-MUSIC_READY_DELAYS = PROVIDER_READY_DELAYS
 # Automatic reapplication budget per component. A patch that makes a service
 # crash repeatedly must not turn into an endless restart loop.
 REAPPLY_LIMIT = 3
@@ -287,6 +285,15 @@ def unverified_build_source(env=None):
 
 def allow_unverified_build(env=None):
     return unverified_build_source(env=env) is not None
+
+
+def unverified_build_reason():
+    source = unverified_build_source()
+    if source == "env":
+        return f"{ALLOW_UNVERIFIED_ENV} is enabled"
+    if source == "persisted":
+        return "persisted unverified-build setting is enabled"
+    return None
 
 
 def format_unverified_status(source=None):
@@ -438,13 +445,8 @@ def require_supported_build():
     build = current_build()
     if is_supported_build(build):
         return build
-    source = unverified_build_source()
-    if source is not None:
-        reason = (
-            f"{ALLOW_UNVERIFIED_ENV} is enabled"
-            if source == "env"
-            else "persisted unverified-build setting is enabled"
-        )
+    reason = unverified_build_reason()
+    if reason:
         log(f"OS build {build} is unverified; continuing because {reason}", error=True)
         return build
     raise RuntimeError(
@@ -850,10 +852,6 @@ def available_provider_pid(pid, get_pid):
         raise RuntimeError("The UI provider is already being debugged")
 
 
-def available_music_pid(pid):
-    available_provider_pid(pid, music_pid)
-
-
 def stop_managed_provider(library, get_pid):
     """Unmap our old provider code before replacing it or restoring a backup."""
     pid = get_pid()
@@ -879,17 +877,10 @@ def stop_managed_provider(library, get_pid):
     raise RuntimeError("The old UI provider is still running")
 
 
-def stop_managed_music(library):
-    return stop_managed_provider(library, music_pid)
-
-
 def stop_all_providers(library):
     stopped = []
     for spec in PROVIDERS:
-        get_pid = provider_pid_getter(spec)
-        was_stopped = (stop_managed_music(library) if spec.name == "music"
-                       else stop_managed_provider(library, get_pid))
-        if was_stopped:
+        if stop_managed_provider(library, provider_pid_getter(spec)):
             stopped.append(spec.name)
             if spec.restart_on_stop:
                 subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle],
@@ -897,8 +888,9 @@ def stop_all_providers(library):
     return stopped
 
 
-def prepare_provider(library, lldb, get_pid, check_pid, bundle, name, *, launch):
+def prepare_provider(spec, library, lldb, *, launch):
     """Install an optional native layout and verify its witness hook."""
+    name, bundle, get_pid = spec.name, spec.bundle, provider_pid_getter(spec)
     if not library.is_file():
         return None
     require_supported_build()
@@ -927,7 +919,7 @@ def prepare_provider(library, lldb, get_pid, check_pid, bundle, name, *, launch)
     # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
     with tempfile.TemporaryDirectory(prefix=f"macisland-{name}-") as scratch:
         def invoke(symbol, load):
-            check_pid(pid)
+            available_provider_pid(pid, get_pid)
             expr = f'void *h = (void *)dlopen({path}, 0x12); bool resident = h != 0; '
             if load:
                 expr += f'if (!h) h = (void *)dlopen({path}, 0x6); '
@@ -979,43 +971,13 @@ def prepare_provider(library, lldb, get_pid, check_pid, bundle, name, *, launch)
         raise RuntimeError(f"The {name} provider did not accept its native layout (state {state})")
 
 
-def prepare_music(library, lldb, *, launch=True):
-    return prepare_provider(library, lldb, music_pid, available_music_pid,
-                            "com.apple.MediaRemoteUIService", "music", launch=launch)
-
-
-def background_providers():
-    return tuple(
-        (spec.name, provider_pid_getter(spec), spec.bundle)
-        for spec in PROVIDERS if spec.name != "music"
-    )
-
-
-def prepare_background_safely(library, lldb, name, get_pid, bundle, *, launch=False):
+def prepare_spec_safely(spec, library, lldb, *, launch):
+    """Optional provider layouts must never prevent the island from loading."""
     try:
-        return prepare_provider(library, lldb, get_pid,
-                                lambda pid: available_provider_pid(pid, get_pid),
-                                bundle, name, launch=launch)
+        return prepare_provider(spec, library, lldb, launch=launch)
     except Exception as error:
-        log(f"Native {name} setup skipped: {error}", error=True)
+        log(f"Native {spec.name} setup skipped: {error}", error=True)
         return None
-
-
-def prepare_music_safely(library, lldb, *, launch=True):
-    """The optional music layout must never prevent the island from loading."""
-    try:
-        return prepare_music(library, lldb, launch=launch)
-    except Exception as error:
-        log(f"Native music layout skipped: {error}", error=True)
-        return None
-
-
-def _prepare_spec_safely(spec, provider_lib, lldb, *, launch):
-    if spec.name == "music":
-        return prepare_music_safely(provider_lib, lldb, launch=launch)
-    return prepare_background_safely(
-        provider_lib, lldb, spec.name, provider_pid_getter(spec), spec.bundle, launch=launch
-    )
 
 
 def inject(state, *, force_debugger=False, only_unpatched_providers=False, launch_music=True):
@@ -1057,7 +1019,7 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
             state[spec.name] = current_id
         else:
             launch = launch_music if spec.launch_on_install else False
-            patched = _prepare_spec_safely(spec, provider_lib, lldb, launch=launch)
+            patched = prepare_spec_safely(spec, provider_lib, lldb, launch=launch)
             state[spec.name] = process_identity(patched)
     return new_pid
 
@@ -1152,7 +1114,7 @@ def ensure_locked(library_path, state):
             continue
         log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
         lldb = find_lldb(required=False)
-        pid = _prepare_spec_safely(spec, library, lldb, launch=False)
+        pid = prepare_spec_safely(spec, library, lldb, launch=False)
         state[spec.name] = process_identity(pid)
 
 
@@ -1788,13 +1750,8 @@ def main():
         build = current_build()
         if is_supported_build(build):
             return
-        source = unverified_build_source()
-        if source is not None:
-            reason = (
-                f"{ALLOW_UNVERIFIED_ENV} is enabled"
-                if source == "env"
-                else "persisted unverified-build setting is enabled"
-            )
+        reason = unverified_build_reason()
+        if reason:
             print(
                 f"Warning: OS build {build} is unverified; continuing because {reason}.",
                 file=sys.stderr,
@@ -1841,13 +1798,10 @@ def main():
                 provider_lib = library_path.with_name("notch-music.dylib")
                 lldb = find_lldb()
                 for spec in PROVIDERS:
-                    if spec.name == "music":
-                        pid = prepare_music(provider_lib, lldb)
-                    else:
-                        pid = prepare_background_safely(
-                            provider_lib, lldb, spec.name, provider_pid_getter(spec), spec.bundle,
-                            launch=spec.launch_on_install,
-                        )
+                    # Music is the primary provider here: report its failure.
+                    launch = spec.launch_on_install
+                    pid = (prepare_provider(spec, provider_lib, lldb, launch=launch) if spec.name == "music"
+                           else prepare_spec_safely(spec, provider_lib, lldb, launch=launch))
                     state[spec.name] = process_identity(pid)
             else:
                 inject(state, force_debugger=args.debugger)
@@ -1896,8 +1850,6 @@ FILES[MUSIC.name] = MUSIC
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
                                       'loader-state.json', 'loader-state.json.next',
                                       ALLOW_UNVERIFIED_FILE.name)]
-# Fallback interval when LaunchAgent watcher detects missed events.
-CHECK_INTERVAL = 30
 WATCHER_THROTTLE_INTERVAL = 10
 
 

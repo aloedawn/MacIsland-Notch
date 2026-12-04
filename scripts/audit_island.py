@@ -4,28 +4,31 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
-import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
+import types
 from typing import Any
 
-DEFAULT_INSTALL_DIR = (
-    Path.home() / "Library/Containers/com.apple.MenuBarAgent/Data/Library/MacIsland"
-)
-AUDIT_FLAG_NAME = "scene-audit.enabled"
-AUDIT_LOG_NAME = "scene-audit.jsonl"
+ROOT = Path(__file__).resolve().parents[1]
 
-# Wing clearance from camera housing edge used when evaluating B안 usable wing width.
-DEFAULT_NOTCH_CLEARANCE = 12.0
-# Minimum single-wing content capacity in Expanded B안 (standard 52pt artwork/icon;
-# wider dual-button providers such as ClockAngel negotiate their own 522pt width).
-TARGET_EXPANDED_WING_CONTENT = 52.0
-AIRDROP_CARD_WIDTH = 274.0
-AIRDROP_SHOULDER_SPAN = 54.0
-AIRDROP_OBSTRUCTION_CLEARANCE = 16.0
+
+def _load_loader() -> types.ModuleType:
+    """The shipped loader owns the scene-audit flag, log and flag rules; reuse them here."""
+    spec = importlib.util.spec_from_file_location("macisland_loader", ROOT / "src/loader/loader.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses in loader.py look themselves up here
+    spec.loader.exec_module(module)
+    return module
+
+
+loader = sys.modules.get("macisland_loader") or _load_loader()
+DEFAULT_INSTALL_DIR = loader.scene_audit_dir()
+AUDIT_FLAG_NAME = loader.AUDIT_FLAG_NAME
+AUDIT_LOG_NAME = loader.AUDIT_LOG_NAME
 
 STOCK_TARGETS: tuple[dict[str, str], ...] = (
     {
@@ -243,177 +246,28 @@ def collect_census() -> list[dict[str, Any]]:
     return rows
 
 
-def _as_float(value: Any) -> float | None:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return None
-
-
-def _is_airdrop_record(record: dict[str, Any]) -> bool:
-    for field in ("client", "elementKind", "persistence"):
-        raw = record.get(field)
-        if raw is not None and "airdrop" in str(raw).lower():
-            return True
-    return False
-
-
-def classify_scene_role(record: dict[str, Any]) -> str:
-    if record.get("family") == "hosted":
-        return "hosted_banner"
-    obs_loc = record.get("obstructionLocation")
-    native = record.get("native") or {}
-    n_margins = native.get("margins") or {}
-    n_max = native.get("max") or {}
-    max_h = _as_float(n_max.get("h"))
-    max_w = _as_float(n_max.get("w"))
-    lead = _as_float(n_margins.get("leading"))
-    trail = _as_float(n_margins.get("trailing"))
-    if isinstance(obs_loc, dict) and "noObstruction" in obs_loc and max_h is not None and max_h <= 42:
-        if max_w is not None and max_w <= 60:
-            return "minimal_detached"
-    if max_h is not None and max_h <= 42:
-        if lead is not None and trail is not None:
-            if lead > 0 and trail == 0:
-                return "compact_leading"
-            if lead == 0 and trail > 0:
-                return "compact_trailing"
-        if max_w is not None and max_w <= 60:
-            return "minimal_detached"
-        return "compact_wing"
-    return "expanded_platter"
-
-
 def analyze_scene_record(record: dict[str, Any]) -> dict[str, Any]:
-    notch = record.get("notch") or {}
+    """The loader's verdict plus the raw geometry the markdown report prints."""
     native = record.get("native") or {}
     patched = record.get("patched") or {}
-    policy = record.get("policy") or {}
+    notch = record.get("notch") or {}
     viewport = record.get("viewport") or {}
-
-    role = classify_scene_role(record)
-    obs_loc = record.get("obstructionLocation")
-    has_no_obstruction_loc = isinstance(obs_loc, dict) and "noObstruction" in obs_loc
-
-    notch_w = _as_float(notch.get("w"))
-    notch_h = _as_float(notch.get("h"))
-    vp_w = _as_float(viewport.get("w"))
-    vp_h = _as_float(viewport.get("h"))
-
-    p_min = patched.get("min") or {}
-    p_max = patched.get("max") or {}
-    p_margins = patched.get("margins") or {}
-    canon_obs = patched.get("canonicalObstructionRect") or {}
-    pub_obs = patched.get("publishedObstructionRect") or {}
-    is_airdrop = _is_airdrop_record(record)
-
-    min_w = _as_float(p_min.get("w"))
-    max_w = _as_float(p_max.get("w"))
-    proposal_w = vp_w if (vp_w and vp_w > 0) else min_w
-    obs_w = _as_float(canon_obs.get("w")) or (notch_w + 2.0 if notch_w else None)
-    pub_obs_h = _as_float(pub_obs.get("h"))
-    lead = _as_float(p_margins.get("leading")) or 0.0
-    trail = _as_float(p_margins.get("trailing")) or 0.0
-    top = _as_float(p_margins.get("top")) or 0.0
-    short_h = _as_float(policy.get("shortHeight")) or 0.0
-    extends_below = bool(policy.get("extendsBelow"))
-    intersects = bool(policy.get("intersects"))
-
-    usable_wing: float | None = None
-    if proposal_w is not None and obs_w is not None and proposal_w >= obs_w:
-        usable_wing = round((proposal_w - obs_w) / 2.0 - max(lead, trail) - DEFAULT_NOTCH_CLEARANCE, 2)
-
-    min_usable_wing: float | None = None
-    if min_w is not None and obs_w is not None and min_w >= obs_w:
-        min_usable_wing = round((min_w - obs_w) / 2.0 - max(lead, trail) - DEFAULT_NOTCH_CLEARANCE, 2)
-
-    p_act = patched.get("activityMetrics")
-    activity_usable_wing: float | None = None
-    if isinstance(p_act, dict):
-        act_max_w = _as_float(p_act.get("expandedMaxWidth"))
-        act_scale = _as_float(p_act.get("expandedScale")) or 1.0
-        act_obs = p_act.get("obstructionSize") or {}
-        act_obs_w = _as_float(act_obs.get("w"))
-        if act_max_w is not None and act_obs_w is not None and act_max_w >= act_obs_w:
-            # Jindo SystemAperture expanded layout applies 20pt horizontal edgeInsets in unscaled space.
-            activity_usable_wing = round(((act_max_w - act_obs_w) / 2.0 - 20.0) * act_scale, 2)
-
-    flags: list[str] = []
-    family = record.get("family")
-    mode = record.get("layoutMode")
-    if role == "minimal_detached" and has_no_obstruction_loc and patched.get("applied"):
-        flags.append("DETACHED_NO_OBSTRUCTION_PATCHED")
-    if role in {"compact_leading", "compact_trailing"} and native.get("obstructionSpace") is None and intersects:
-        flags.append("COMPACT_TRANSITION_MARGIN_JITTER")
-    if short_h > 0:
-        flags.append("DROPPED_BELOW_NOTCH")
-    if intersects and extends_below and short_h == 0 and notch_h is not None and top < notch_h:
-        flags.append("TOP_MARGIN_COLLISION")
-    if (
-        family == "elementView"
-        and role == "expanded_platter"
-        and (mode == "expanded" or extends_below)
-        and short_h == 0
-        and activity_usable_wing is not None
-        and activity_usable_wing < TARGET_EXPANDED_WING_CONTENT
-    ):
-        flags.append("ACTIVITY_METRICS_STARVED")
-    if (
-        is_airdrop
-        and family == "elementView"
-        and role == "expanded_platter"
-        and (mode == "expanded" or extends_below)
-        and short_h == 0
-    ):
-        airdrop_floor = max(AIRDROP_CARD_WIDTH, (notch_w or 0.0) + AIRDROP_SHOULDER_SPAN)
-        if min_w is not None and min_w > airdrop_floor + 16.0:
-            flags.append("AIRDROP_DEAD_WINGS")
-        if notch_h is not None and (pub_obs_h is None or pub_obs_h < notch_h + AIRDROP_OBSTRUCTION_CLEARANCE):
-            flags.append("AIRDROP_NOTCH_CLIP")
-    if (
-        not is_airdrop
-        and family == "elementView"
-        and role == "expanded_platter"
-        and (mode == "expanded" or extends_below)
-        and short_h == 0
-        and min_usable_wing is not None
-        and min_usable_wing < TARGET_EXPANDED_WING_CONTENT
-    ):
-        flags.append("MIN_WING_STARVED")
-    if (
-        not is_airdrop
-        and family == "elementView"
-        and role == "expanded_platter"
-        and mode in {None, "expanded"}
-        and extends_below
-        and short_h == 0
-        and usable_wing is not None
-        and usable_wing < TARGET_EXPANDED_WING_CONTENT
-    ):
-        flags.append("VIEWPORT_WING_STARVED")
-    if not flags:
-        flags.append("OK")
-
+    _as_float = loader._audit_float
+    verdict = loader._analyze_audit_record(record)
     return {
-        "client": record.get("client"),
-        "elementKind": record.get("elementKind"),
-        "role": role,
-        "layoutMode": mode,
-        "family": family,
-        "notch": {"w": notch_w, "h": notch_h},
-        "viewport": {"w": vp_w, "h": vp_h},
+        **{key: verdict[key] for key in ("client", "elementKind", "role", "layoutMode", "family")},
+        "notch": {"w": _as_float(notch.get("w")), "h": _as_float(notch.get("h"))},
+        "viewport": {"w": _as_float(viewport.get("w")), "h": _as_float(viewport.get("h"))},
         "nativeMin": native.get("min"),
         "nativeMax": native.get("max"),
         "nativeMargins": native.get("margins"),
         "nativeActivityMetrics": native.get("activityMetrics"),
-        "patchedMin": p_min,
-        "patchedMax": p_max,
-        "patchedMargins": p_margins,
-        "patchedActivityMetrics": p_act,
-        "shortHeight": short_h,
-        "minUsableWing": min_usable_wing,
-        "viewportUsableWing": usable_wing,
-        "activityUsableWing": activity_usable_wing,
-        "flags": flags,
+        "patchedMin": patched.get("min") or {},
+        "patchedMax": patched.get("max") or {},
+        "patchedMargins": patched.get("margins") or {},
+        "patchedActivityMetrics": patched.get("activityMetrics"),
+        "shortHeight": _as_float((record.get("policy") or {}).get("shortHeight")) or 0.0,
+        **{key: verdict[key] for key in ("minUsableWing", "viewportUsableWing", "activityUsableWing", "flags")},
     }
 
 
@@ -452,17 +306,6 @@ def summarize_audit_log(log_path: Path) -> dict[str, Any]:
         "scene_groups": list(grouped.values()),
         "short_host_events": short_events,
     }
-
-
-def set_audit_enabled(install_dir: Path, enabled: bool) -> Path:
-    install_dir.mkdir(parents=True, exist_ok=True)
-    flag = install_dir / AUDIT_FLAG_NAME
-    if enabled:
-        fd = os.open(str(flag), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        os.close(fd)
-    else:
-        flag.unlink(missing_ok=True)
-    return flag
 
 
 def format_markdown_report(summary: dict[str, Any]) -> str:
@@ -518,15 +361,15 @@ def main(argv: list[str] | None = None) -> int:
     log_path = install_dir / AUDIT_LOG_NAME
 
     if args.cmd == "enable":
-        set_audit_enabled(install_dir, True)
+        loader.set_scene_audit_enabled(True, install_dir)
         print(f"Enabled scene audit: {flag}")
         return 0
     if args.cmd == "disable":
-        set_audit_enabled(install_dir, False)
+        loader.set_scene_audit_enabled(False, install_dir)
         print(f"Disabled scene audit: {flag}")
         return 0
     if args.cmd == "clear":
-        log_path.unlink(missing_ok=True)
+        loader.clear_scene_audit(install_dir)
         print(f"Cleared audit log: {log_path}")
         return 0
     if args.cmd == "status":

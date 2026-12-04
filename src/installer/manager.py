@@ -31,8 +31,6 @@ FILES[MUSIC.name] = MUSIC
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
                                       'loader-state.json', 'loader-state.json.next',
                                       ALLOW_UNVERIFIED_FILE.name)]
-# Fallback interval when LaunchAgent watcher detects missed events.
-CHECK_INTERVAL = 30
 WATCHER_THROTTLE_INTERVAL = 10
 
 
