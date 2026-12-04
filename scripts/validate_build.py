@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
 """Validate MacIsland Notch on a new macOS beta build and draft its support commit.
 
-DRAFT v0 — not yet in the repo. Intended location: scripts/validate_build.py.
-
 Stages (each one writes into the same report; any FAIL stops the verdict at FAIL):
 
   1. preflight  read-only. OS build, executable slice, SIP/LLDB probe (loader --doctor --json)
                 and a static census of the stock HUD binaries (audit_island.collect_census),
                 diffed against the fingerprint of the last verified build.
   2. tests      the full unittest suite, with the candidate build treated as supported so the
-                real-framework clock/banner/Spotlight tests run instead of silently skipping.
-                Needs the MACISLAND_CANDIDATE_BUILD hook in tests/helpers.py (see helpers.patch).
+                real-framework clock/banner/Spotlight tests run instead of silently skipping
+                (via the MACISLAND_CANDIDATE_BUILD hook in tests/helpers.py).
   3. live       opt-in (--live). Reinstalls from this checkout with --allow-unverified, then
                 checks `loader.py --doctor --json`: MenuBarAgent and every running provider
                 must be the patched instance, nothing paused.
@@ -30,7 +28,6 @@ Lines marked GUESS are assumptions that need Dawn's confirmation.
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -38,7 +35,6 @@ import re
 import subprocess
 import sys
 import time
-import types
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,16 +55,10 @@ SCENARIOS = (
 REQUIRED_PROVIDERS = ("music", "clock")
 
 
-def load_module(path: Path, name: str) -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module  # dataclasses in loader.py look themselves up here
-    spec.loader.exec_module(module)
-    return module
+sys.path.insert(0, str(ROOT / "scripts"))
+import audit_island as audit  # noqa: E402
 
-
-loader = load_module(LOADER_SRC, "macisland_loader")
-audit = load_module(ROOT / "scripts/audit_island.py", "macisland_audit")
+loader = audit.loader
 
 
 class Report:
