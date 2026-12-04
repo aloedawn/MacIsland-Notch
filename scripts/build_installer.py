@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Assemble the self-contained root install.sh from modular sources under src/."""
 
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path

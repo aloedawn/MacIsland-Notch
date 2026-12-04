@@ -211,7 +211,8 @@ def stage_tests(report: Report) -> None:
     )
     tail = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else ""
     skipped = re.findall(r"^(test\S+) .*\.\.\. skipped '(.*)'$", result.stderr, re.MULTILINE)
-    build_skips = [name for name, why in skipped if "macOS 27.3 beta" in why]
+    gate_builds = (*loader.SUPPORTED_BUILDS, report.build)
+    build_skips = [name for name, why in skipped if any(b in why for b in gate_builds)]
     notes = [tail]
     if result.returncode:
         status = "FAIL"
