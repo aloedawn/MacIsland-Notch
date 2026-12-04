@@ -125,12 +125,15 @@ class DebuggerLoadingTests(unittest.TestCase):
         self.assertEqual(calls[-1], [loader.LAUNCHCTL, "kickstart", "gui/502/test.service"])
 
 
+MUSIC_SPEC = next(spec for spec in loader.PROVIDERS if spec.name == "music")
+
+
 class MusicProviderTests(unittest.TestCase):
     def test_unrelated_mapping_does_not_stop_the_provider(self):
         with patch.object(loader, "music_pid", return_value="123"), \
              patch.object(loader.subprocess, "check_output", return_value="__TEXT /other/notch-music.dylib"), \
              patch.object(loader.os, "kill") as kill:
-            loader.stop_managed_music(Path("/managed/notch-music.dylib"))
+            loader.stop_managed_provider(Path("/managed/notch-music.dylib"), loader.music_pid)
         kill.assert_not_called()
 
     def test_exiting_provider_during_pgrep_ps_race_returns_none(self):
@@ -169,13 +172,13 @@ class MusicProviderTests(unittest.TestCase):
             library.touch()
             with patch.dict(os.environ, env or {}, clear=False), \
                  patch.object(loader, "music_pid", return_value="123"), \
-                 patch.object(loader, "available_music_pid"), \
-                 patch.object(loader.subprocess, "check_output", return_value=build or loader.SUPPORTED_BUILD), \
+                 patch.object(loader, "available_provider_pid"), \
+                 patch.object(loader.subprocess, "check_output", return_value=build or loader.SUPPORTED_BUILDS[0]), \
                  patch.object(loader.subprocess, "run", side_effect=execute), \
                  patch.object(loader.time, "sleep"), \
                  patch("sys.stdout", new=io.StringIO()), \
                  patch("sys.stderr", new=io.StringIO()):
-                pid = loader.prepare_music(library, "/test/lldb")
+                pid = loader.prepare_provider(MUSIC_SPEC, library, "/test/lldb", launch=True)
                 self.last_lldb_commands = lldb_commands
                 return pid
 
@@ -196,7 +199,7 @@ class MusicProviderTests(unittest.TestCase):
 
     def test_provider_that_never_becomes_ready_fails(self):
         with self.assertRaisesRegex(RuntimeError, "state 0"):
-            self.prepare(["0"] * len(loader.MUSIC_READY_DELAYS))
+            self.prepare(["0"] * len(loader.PROVIDER_READY_DELAYS))
 
     def test_unsupported_build_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -205,7 +208,7 @@ class MusicProviderTests(unittest.TestCase):
             with patch.dict(os.environ, {loader.ALLOW_UNVERIFIED_ENV: ""}, clear=False), \
                  patch.object(loader.subprocess, "check_output", return_value="99A999"), \
                  self.assertRaisesRegex(RuntimeError, "Unsupported OS build"):
-                loader.prepare_music(library, "/test/lldb")
+                loader.prepare_provider(MUSIC_SPEC, library, "/test/lldb", launch=True)
 
     def test_all_supported_builds_and_opt_in_unverified_build_pass_native_flag(self):
         for build in loader.SUPPORTED_BUILDS:
@@ -249,7 +252,7 @@ class MusicProviderTests(unittest.TestCase):
             with patch.object(loader, "require_supported_build"), \
                  patch.object(loader, "music_pid") as provider, \
                  self.assertRaisesRegex(RuntimeError, "symbolic link"):
-                loader.prepare_music(library, "/test/lldb")
+                loader.prepare_provider(MUSIC_SPEC, library, "/test/lldb", launch=True)
             provider.assert_not_called()
 
 
@@ -298,12 +301,10 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
-                 patch.object(loader, "prepare_music_safely") as prep_music, \
-                 patch.object(loader, "prepare_background_safely", return_value=None) as prep_bg, \
+                 patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
                 loader.inject(state, only_unpatched_providers=True, launch_music=False)
-            prep_music.assert_not_called()
-            self.assertEqual([call.args[2] for call in prep_bg.call_args_list], ["spotlight", "banner"])
+            self.assertEqual([call.args[0].name for call in prep.call_args_list], ["spotlight", "banner"])
             self.assertEqual(state["menubar"], "456@t")
             self.assertEqual(state["music"], "77@t")
             self.assertEqual(state["clock"], "88@t")
@@ -329,7 +330,7 @@ class StrategyTests(unittest.TestCase):
 
     def check_strategy(self, boot_arguments, *, traced, expected, build=None,
                        music_error=False, argv=()):
-        build = build or loader.SUPPORTED_BUILD
+        build = build or loader.SUPPORTED_BUILDS[0]
 
         def output(argv, **kwargs):
             if argv[0] == "/usr/bin/sw_vers":
@@ -342,7 +343,9 @@ class StrategyTests(unittest.TestCase):
                 return "00000800\n" if traced else "00000000\n"
             raise AssertionError(argv)
 
-        def music(*args, **kwargs):
+        def music(spec, *args, **kwargs):
+            if spec.name != "music":
+                return None
             if music_error:
                 raise RuntimeError("provider busy")
             return "77"
@@ -359,7 +362,7 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
-                 patch.object(loader, "prepare_music", side_effect=music) as prepare, \
+                 patch.object(loader, "prepare_provider", side_effect=music) as prepare, \
                  patch.object(loader, "debugger_load", return_value=456) as debugger, \
                  patch.object(loader, "legacy_main", return_value=456) as legacy, \
                  patch("sys.stderr", new=io.StringIO()):
@@ -376,7 +379,8 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(state["menubar"], "456@t")
             self.assertEqual(state["music"], None if music_error else "77@t")
         if expected == "music":
-            prepare.assert_called_once()
+            self.assertEqual([call.args[0].name for call in prepare.call_args_list],
+                             [spec.name for spec in loader.PROVIDERS])
             self.assertEqual(state["music"], "77@t")
 
 
@@ -389,7 +393,7 @@ class EnsureTests(unittest.TestCase):
                 library.with_name("notch-music.dylib").touch()
             with patch.object(loader, "LIBRARY", str(library)):
                 loader.save_state(state)
-                with patch.object(loader, "current_build", return_value=build or loader.SUPPORTED_BUILD), \
+                with patch.object(loader, "current_build", return_value=build or loader.SUPPORTED_BUILDS[0]), \
                      patch.object(loader, "menu_bar_agent_pid", return_value=1), \
                      patch.object(loader, "music_pid", return_value="2"), \
                      patch.object(loader, "clock_pid", return_value=None), \
@@ -399,12 +403,12 @@ class EnsureTests(unittest.TestCase):
                                   side_effect=lambda pid: {1: menubar, "2": music, "3": spotlight}.get(pid)), \
                      patch.object(loader, "find_lldb", return_value="/test/lldb"), \
                      patch.object(loader, "inject") as inject, \
-                     patch.object(loader, "prepare_music_safely", return_value="2") as prepare, \
-                     patch.object(loader, "prepare_background_safely", return_value="3") as background, \
+                     patch.object(loader, "prepare_spec_safely",
+                                  side_effect=lambda spec, *a, **k: "2" if spec.name == "music" else "3") as prep, \
                      patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
                     loader.ensure()
-                self.background = background
-                return loader.load_state(), inject, prepare
+                self.prepared = [call.args[0].name for call in prep.call_args_list]
+                return loader.load_state(), inject, prep
 
     def test_patched_instance_is_left_alone(self):
         _, inject, prepare = self.run_ensure({"menubar": "10@a"})
@@ -438,18 +442,17 @@ class EnsureTests(unittest.TestCase):
         state, inject, prepare = self.run_ensure({"menubar": "10@a", "music": "1@old"},
                                                  music="2@b", music_library=True)
         inject.assert_not_called()
-        prepare.assert_called_once()
+        self.assertEqual(self.prepared, ["music"])
         self.assertEqual(prepare.call_args.kwargs, {"launch": False})
 
     def test_new_spotlight_process_is_patched_once_without_restarting_the_menu_bar(self):
         state, inject, _ = self.run_ensure(
             {"menubar": "10@a", "spotlight": "3@old"}, spotlight="3@new", music_library=True)
         self.assertEqual(state["spotlight"], "3@new")
-        self.background.assert_called_once()
-        self.assertEqual(self.background.call_args.args[2], "spotlight")
+        self.assertEqual(self.prepared, ["spotlight"])
         inject.assert_not_called()
         self.run_ensure(state, spotlight="3@new", music_library=True)
-        self.background.assert_not_called()
+        self.assertEqual(self.prepared, [])
 
     def test_unsupported_build_pauses_quietly(self):
         with patch.dict(os.environ, {loader.ALLOW_UNVERIFIED_ENV: ""}, clear=False):
@@ -971,14 +974,11 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
-                 patch.object(loader, "prepare_music_safely", return_value="77") as prep_music, \
-                 patch.object(loader, "prepare_background_safely", return_value=None) as prep_bg, \
+                 patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
                 loader.inject({}, launch_music=True)
-            prep_music.assert_called_once()
-            self.assertTrue(prep_music.call_args.kwargs["launch"])
-            bg_launches = {c.args[2]: c.kwargs.get("launch") for c in prep_bg.call_args_list}
-            self.assertEqual(bg_launches, {"clock": True, "spotlight": False, "banner": False})
+            launches = {c.args[0].name: c.kwargs.get("launch") for c in prep.call_args_list}
+            self.assertEqual(launches, {"music": True, "clock": True, "spotlight": False, "banner": False})
 
     def test_scene_audit_summary_and_doctor_report_flagged_clients(self):
         with tempfile.TemporaryDirectory() as tmp:
