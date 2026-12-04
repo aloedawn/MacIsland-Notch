@@ -277,7 +277,9 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
                     if (MacIslandIsNativeUnionFill(source) || (nativeTop > 0 && fabs(nativeTop - pixel) < 0.05)) inset = pixel;
                 }
             }
-            CGFloat flare = MacIslandNotchFlare;
+            // The shoulder follows the panel's own housing fillet.
+            NSNumber *fillet = MacIslandScreenLayoutForLayer(source)[@"fillet"];
+            CGFloat flare = fillet ? fillet.doubleValue : MacIslandNotchFlare;
             // Reach the camera housing's last physical row in scaled modes.
             CGFloat bottom = MacIslandNativeSceneEdgeCompensation(source) +
                              [MacIslandScreenLayoutForLayer(source)[@"bottomSnap"] doubleValue];
@@ -393,7 +395,10 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
                     maskLayer.position = origin;
                     maskLayer.contentsScale = MAX(source.contentsScale, 2);
                     BOOL peerOwnsShoulder = hasOpaqueContourPeer(self);
-                    CGPathRef path = MacIslandNotchMaskPathAtTop(size, top, !peerOwnsShoulder, scaleY);
+                    NSNumber *corner = MacIslandScreenLayoutForLayer(source)[@"corner"];
+                    CGPathRef path = MacIslandNotchMaskPathAtTop(
+                        size, top, !peerOwnsShoulder, scaleY, MacIslandObserverPaintExtensions(self).horizontalFlare,
+                        corner ? corner.doubleValue : 14);
                     maskLayer.path = path;
                     CGPathRelease(path);
                     [CATransaction commit];
