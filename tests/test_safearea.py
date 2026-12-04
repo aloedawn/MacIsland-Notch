@@ -40,6 +40,7 @@ class SafeAreaSettingsTests(unittest.TestCase):
             self.assertIn("activity_expanded=430@1.0x", result.stdout)
             self.assertIn("max_content_220=569", result.stdout)
             self.assertIn("restored_corners=nil", result.stdout)
+            self.assertIn("scale_matrix=ok cases=8", result.stdout)
 
             audit_log = Path(temp) / "scene-audit.jsonl"
             env = dict(os.environ, MACISLAND_AUDIT_LOG=str(audit_log))
