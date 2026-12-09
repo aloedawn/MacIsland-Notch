@@ -671,6 +671,31 @@ int main(void) {
             return 1;
         }
 
+        // AirDropUI Live Activity with ActivityMetricsRequest (real macOS sends metrics on
+        // AirDropActivityAttributes scenes): airDropScene must take precedence over generic
+        // activitySummary.present so width stays at 274pt instead of inflating to 384pt.
+        NSObject<MacIslandTestSettings> *m16Metrics = [mutableClass new];
+        [m16Metrics setClientIdentifier:@"com.apple.Sharing.AirDropUI"];
+        [m16Metrics setElementKindIdentifier:[@"\"AirDropActivityAttributes\"" dataUsingEncoding:NSUTF8StringEncoding]];
+        [m16Metrics setIntegratedLayoutMode:@3];
+        [m16Metrics setDisplayConfiguration:displayConfigWithID(303)];
+        [m16Metrics setMetrics:nativeMetricsData];
+        [m16Metrics setElementViewLayoutMargins:airdropMargins];
+        [m16Metrics setElementViewMinimumSize:airdropMin];
+        [m16Metrics setElementViewMaximumSize:airdropMax];
+        [m16Metrics setIntegratedObstructionRectCoordinateSpace:airdropSpace];
+        [m16Metrics setIntegratedObstructionRect:airdropObs];
+        NSSize adMetMin = [[m16Metrics elementViewMinimumSize] sizeValue];
+        NSSize adMetMax = [[m16Metrics elementViewMaximumSize] sizeValue];
+        NSRect adMetObs = [[m16Metrics integratedObstructionRect] rectValue];
+        if (fabs(adMetMin.width - 274.0) > 0.001 || fabs(adMetMin.height - 64.0) > 0.001 ||
+            fabs(adMetMax.width - 569.0) > 0.001 ||
+            fabs(adMetObs.size.height - 56.0) > 0.001) {
+            fprintf(stderr, "AirDrop scene with ActivityMetricsRequest got wrong geometry: min=(%.1f,%.1f) max=(%.1f,%.1f) obsH=%.1f\n",
+                    adMetMin.width, adMetMin.height, adMetMax.width, adMetMax.height, adMetObs.size.height);
+            return 1;
+        }
+
         // Late elementKindIdentifier / clientIdentifier assignment after geometry is already set:
         NSObject<MacIslandTestSettings> *m17 = [mutableClass new];
         [m17 setDisplayConfiguration:displayConfigWithID(303)];
@@ -784,6 +809,26 @@ int main(void) {
             fabs(srPatchedMax.width - 569.0) > 0.001) {
             fprintf(stderr, "unexpected ScreenRecording 220pt geometry: min=(%.1f,%.1f) max=(%.1f,%.1f)\n",
                     srPatchedMin.width, srPatchedMin.height, srPatchedMax.width, srPatchedMax.height);
+            return 1;
+        }
+
+        NSObject<MacIslandTestSettings> *srMetrics = [mutableClass new];
+        [srMetrics setClientIdentifier:@"com.apple.screencaptureui"];
+        [srMetrics setElementKindIdentifier:[@"\"ScreenRecordingActivityAttributes\"" dataUsingEncoding:NSUTF8StringEncoding]];
+        [srMetrics setIntegratedLayoutMode:@3];
+        [srMetrics setDisplayConfiguration:displayConfigWithID(303)];
+        [srMetrics setMetrics:nativeMetricsData];
+        [srMetrics setElementViewLayoutMargins:srMargins];
+        [srMetrics setElementViewMinimumSize:srMinValue];
+        [srMetrics setElementViewMaximumSize:srMaxValue];
+        [srMetrics setIntegratedObstructionRectCoordinateSpace:srSpace];
+        [srMetrics setIntegratedObstructionRect:srObs];
+        NSSize srMetMin = [[srMetrics elementViewMinimumSize] sizeValue];
+        NSSize srMetMax = [[srMetrics elementViewMaximumSize] sizeValue];
+        if (fabs(srMetMin.width - 420.0) > 0.001 || fabs(srMetMin.height - 60.0) > 0.001 ||
+            fabs(srMetMax.width - 569.0) > 0.001) {
+            fprintf(stderr, "ScreenRecording scene with ActivityMetricsRequest got wrong geometry: min=(%.1f,%.1f) max=(%.1f,%.1f)\n",
+                    srMetMin.width, srMetMin.height, srMetMax.width, srMetMax.height);
             return 1;
         }
 

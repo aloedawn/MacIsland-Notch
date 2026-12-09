@@ -288,7 +288,7 @@ class StrategyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             library = Path(scratch) / "island.dylib"
             library.touch()
-            state = {"music": "77@t", "clock": "88@t", "spotlight": None, "banner": None}
+            state = {"music": "77@t", "clock": "88@t", "spotlight": None, "banner": None, "airdrop": None}
             with patch.object(loader, "LIBRARY", str(library)), \
                  patch.object(loader, "require_supported_build"), \
                  patch.object(loader, "amfi_globally_disabled", return_value=False), \
@@ -300,11 +300,12 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value="88"), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
                 loader.inject(state, only_unpatched_providers=True, launch_music=False)
-            self.assertEqual([call.args[0].name for call in prep.call_args_list], ["spotlight", "banner"])
+            self.assertEqual([call.args[0].name for call in prep.call_args_list], ["spotlight", "banner", "airdrop"])
             self.assertEqual(state["menubar"], "456@t")
             self.assertEqual(state["music"], "77@t")
             self.assertEqual(state["clock"], "88@t")
@@ -361,6 +362,7 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_provider", side_effect=music) as prepare, \
                  patch.object(loader, "debugger_load", return_value=456) as debugger, \
@@ -399,6 +401,7 @@ class EnsureTests(unittest.TestCase):
                      patch.object(loader, "clock_pid", return_value=None), \
                      patch.object(loader, "spotlight_pid", return_value="3"), \
                      patch.object(loader, "banner_pid", return_value=None), \
+                     patch.object(loader, "airdrop_pid", return_value=None), \
                      patch.object(loader, "process_identity",
                                   side_effect=lambda pid: {1: menubar, "2": music, "3": spotlight}.get(pid)), \
                      patch.object(loader, "find_lldb", return_value="/test/lldb"), \
@@ -485,6 +488,7 @@ class EnsureTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
                  patch("sys.stdout", new=io.StringIO()) as out:
                 loader.print_status(False)
             self.assertIn(f"OS build: {build} (supported)", out.getvalue())
@@ -498,6 +502,7 @@ class EnsureTests(unittest.TestCase):
              patch.object(loader, "clock_pid", return_value=None), \
              patch.object(loader, "spotlight_pid", return_value=None), \
              patch.object(loader, "banner_pid", return_value=None), \
+             patch.object(loader, "airdrop_pid", return_value=None), \
              patch("sys.stdout", new=io.StringIO()) as out:
             loader.print_status(False)
         self.assertIn("OS build: 99A999 (unverified; allowed by MACISLAND_ALLOW_UNVERIFIED_BUILD)", out.getvalue())
@@ -912,6 +917,7 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
              patch.object(loader, "clock_pid", return_value=None), \
              patch.object(loader, "spotlight_pid", return_value=None), \
              patch.object(loader, "banner_pid", return_value=None), \
+             patch.object(loader, "airdrop_pid", return_value=None), \
              patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
              patch("sys.stdout", new=io.StringIO()) as out:
             loader.main()
@@ -920,6 +926,7 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
         self.assertEqual(payload["displays"], fake_displays)
         self.assertEqual(payload["lldb_probe"], {"ok": True, "detail": "ok"})
         self.assertIn("banner", payload["providers"])
+        self.assertIn("airdrop", payload["providers"])
         self.assertIn("architecture", payload)
         self.assertIn("scene_audit", payload)
 
@@ -973,12 +980,13 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
                 loader.inject({}, launch_music=True)
             launches = {c.args[0].name: c.kwargs.get("launch") for c in prep.call_args_list}
-            self.assertEqual(launches, {"music": True, "clock": True, "spotlight": False, "banner": False})
+            self.assertEqual(launches, {"music": True, "clock": True, "spotlight": False, "banner": False, "airdrop": False})
 
     def test_scene_audit_summary_and_doctor_report_flagged_clients(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1026,6 +1034,7 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
                  patch("sys.stdout", new=io.StringIO()) as out:
                 loader.print_doctor()
             text = out.getvalue()
@@ -1067,6 +1076,10 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
         self.assertEqual(
             loader.parse_connected_provider("Client process connected: [osservice<com.apple.controlcenter(502)>:1298]"),
             "banner",
+        )
+        self.assertEqual(
+            loader.parse_connected_provider("Client process connected: [osservice<com.apple.sharing.airdropui(502)>:57480]"),
+            "airdrop",
         )
         self.assertIsNone(
             loader.parse_connected_provider("Client process connected: [app<application.com.example.App(502)>:55]")

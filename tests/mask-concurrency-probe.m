@@ -200,6 +200,35 @@ int main(void) {
                 CGColorRelease(black);
                 return 8;
             }
+            // 3. Idle hover zoom (blur inactive, static 220x38 notch cover visible in scene):
+            //    primary must keep outward bezel fillets (path minX == 0, width == full painted width)
+            //    both at rest and while CAPresentationModifier expands/collapses it past the static cover.
+            peer.hidden = NO;
+            SEL setValVel = NSSelectorFromString(@"setValue:velocity:");
+            SEL flushGroup = NSSelectorFromString(@"flushWithTargetTime:");
+            if (primarySizeMod && group &&
+                [primarySizeMod respondsToSelector:setValVel] && [group respondsToSelector:flushGroup]) {
+                CGFloat hoverWidths[] = {220.0, 242.0, 228.0, 220.0};
+                double hoverTime = CACurrentMediaTime();
+                for (size_t hi = 0; hi < sizeof(hoverWidths) / sizeof(hoverWidths[0]); hi++) {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(
+                        primarySizeMod, setValVel, [NSValue valueWithSize:NSMakeSize(hoverWidths[hi], 42.0)], nil);
+                    hoverTime += 1.0 / 120.0;
+                    ((void (*)(id, SEL, double))objc_msgSend)(group, flushGroup, hoverTime);
+                    CAShapeLayer *pm = (CAShapeLayer *)primary.mask;
+                    CGRect pb = pm.path ? CGPathGetBoundingBox(pm.path) : CGRectZero;
+                    if (fabs(pb.origin.x) > 0.5 || fabs(pb.size.width - pm.bounds.size.width) > 0.5) {
+                        fprintf(stderr, "idle hover lost outward fillets at w=%.1f: pb=(%.1f,%.1f,%.1f,%.1f) maskB=(%.1f,%.1f)\n",
+                                hoverWidths[hi], pb.origin.x, pb.origin.y, pb.size.width, pb.size.height,
+                                pm.bounds.size.width, pm.bounds.size.height);
+                        CGColorRelease(black);
+                        return 9;
+                    }
+                }
+                ((void (*)(id, SEL, id, id))objc_msgSend)(
+                    primarySizeMod, setValVel, [NSValue valueWithSize:NSMakeSize(220.0, 38.0)], nil);
+                ((void (*)(id, SEL, double))objc_msgSend)(group, flushGroup, hoverTime + 1.0 / 120.0);
+            }
             [blur setValue:@(6.6667) forKey:@"inputRadius"];
         }
         peer.hidden = NO;

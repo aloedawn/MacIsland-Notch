@@ -111,6 +111,8 @@ if [[ "$MODE" != --uninstall ]]; then
 
   # @EMBED src/providers/banner.swift banner.swift MACISLAND_BANNER_SWIFT
 
+  # @EMBED src/providers/airdrop.swift airdrop.swift MACISLAND_AIRDROP_SWIFT
+
   # @EMBED src/providers/spotlight.m spotlight.m MACISLAND_SPOTLIGHT_M
 
   TARGET_ARCH="$(/usr/bin/python3 "$SCRATCH/loader.py" --detect-arch)"
@@ -139,7 +141,7 @@ if [[ "$MODE" != --uninstall ]]; then
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
     "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
-    "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" \
+    "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
     -Xlinker -undefined -Xlinker dynamic_lookup \
     -Xlinker -install_name -Xlinker @rpath/notch-music.dylib \

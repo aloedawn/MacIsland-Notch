@@ -165,8 +165,10 @@ extern void mi_clock_body_4(void);
 extern void mi_clock_body_5(void);
 extern void mi_clock_body_6(void);
 extern void mi_banner_body(void);
+extern void mi_airdrop_body(void);
+extern void mi_airdrop_platter_body(void);
 
-static void (*const mi_witness_entries[8])(void) = {
+static void (*const mi_witness_entries[10])(void) = {
     mi_surface_body,
     mi_clock_body_1,
     mi_clock_body_2,
@@ -175,12 +177,14 @@ static void (*const mi_witness_entries[8])(void) = {
     mi_clock_body_5,
     mi_clock_body_6,
     mi_banner_body,
+    mi_airdrop_body,
+    mi_airdrop_platter_body,
 };
 
-__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[8];
+__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[10];
 
 uintptr_t mi_prepare_witness_body(uint32_t index, uintptr_t *slot, uint32_t discriminator) {
-    if (index >= 8) return 0;
+    if (index >= 10) return 0;
     void (*entry)(void) = mi_witness_entries[index];
 #if __has_feature(ptrauth_calls)
     uintptr_t context = ptrauth_blend_discriminator(slot, discriminator);

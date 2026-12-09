@@ -27,12 +27,13 @@ ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60")
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
 SPOTLIGHT_EXE = "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI"
 CONTROLCENTER_EXE = "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
+AIRDROP_EXE = "/System/Library/CoreServices/AirDropUI.app/Contents/MacOS/AirDropUI"
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_TYPE_X86_64 = 0x01000007
 ARM64E_SUBTYPES = {2: "arm64e", 12: "arm64e.x1"}
@@ -86,6 +87,9 @@ PROVIDERS = (
     ProviderSpec(
         "banner", CONTROLCENTER_EXE, "com.apple.controlcenter", "banner_pid",
     ),
+    ProviderSpec(
+        "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
+    ),
 )
 MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
 PROVIDER_LOG_TOKENS = (
@@ -94,6 +98,8 @@ PROVIDER_LOG_TOKENS = (
     ("com.apple.campo", "spotlight"),
     ("Siri AI", "spotlight"),
     ("com.apple.controlcenter", "banner"),
+    ("com.apple.sharing.airdropui", "airdrop"),
+    ("AirDropUI", "airdrop"),
 )
 
 
@@ -702,6 +708,10 @@ def spotlight_pid():
 
 def banner_pid():
     return provider_pid(CONTROLCENTER_EXE)
+
+
+def airdrop_pid():
+    return provider_pid(AIRDROP_EXE)
 
 
 def provider_pid_getter(spec):
