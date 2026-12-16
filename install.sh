@@ -188,6 +188,16 @@ PROVIDER_READY_DELAYS = (0.15, 0.35, 0.75, 1.5, 2.5)
 # Automatic reapplication budget per component. A patch that makes a service
 # crash repeatedly must not turn into an endless restart loop.
 REAPPLY_LIMIT = 3
+# LLDB bounds each injected call itself (-t, microseconds) and then restores the
+# thread. The outer limit only catches an LLDB that hangs; it must stay far
+# above attach time on a loaded system, because killing LLDB while a call is in
+# flight leaves the hijacked thread returning into the executable's entry
+# point (LLDB's call return address), which re-runs main() inside the provider.
+PROVIDER_EXPR_TIMEOUT_US = 10_000_000
+PROVIDER_LLDB_TIMEOUT = 180
+# Automatic provider attaches wait while the 1-minute load average exceeds
+# this many runnable threads per CPU (indexing right after an OS update).
+HIGH_LOAD_PER_CPU = 2.0
 REAPPLY_WINDOW = 15 * 60
 WATCH_LOG_PREDICATE = (
     'process == "MenuBarAgent" AND subsystem == "com.apple.FrontBoard" '
@@ -248,6 +258,21 @@ PROVIDER_LOG_TOKENS = (
     ("com.apple.InCallService", "facetime"),
     ("MacInCallService", "facetime"),
 )
+
+
+class TaintedProviderError(RuntimeError):
+    """LLDB was killed while it may have been running code inside a provider."""
+
+
+def system_overloaded(load=None, cpus=None):
+    if load is None:
+        try:
+            load = os.getloadavg()[0]
+        except OSError:
+            return False
+    if cpus is None:
+        cpus = os.cpu_count() or 1
+    return load > HIGH_LOAD_PER_CPU * cpus
 
 
 def log(message, *, error=False):
@@ -1025,12 +1050,18 @@ def prepare_provider(spec, library, lldb, *, launch):
                     )
             expr += (f'int (*fn)(void) = h ? (int(*)(void))(void *)dlsym(h, "{symbol}") : 0; '
                      'int rc = !h ? -101 : (fn ? fn() : -100); if (resident) (int)dlclose(h); (int)rc')
-            result = subprocess.run(
-                [lldb, "--no-lldbinit", "--batch", "--attach-pid", pid,
-                 "-O", f"settings set symbols.clang-modules-cache-path {scratch}/modules",
-                 "-o", "expr -a true -t 10000000 -l objc++ -- " + expr,
-                 "-o", "process detach"], capture_output=True, text=True, timeout=40,
-            )
+            try:
+                result = subprocess.run(
+                    [lldb, "--no-lldbinit", "--batch", "--attach-pid", pid,
+                     "-O", f"settings set symbols.clang-modules-cache-path {scratch}/modules",
+                     "-o", f"expr -a true -t {PROVIDER_EXPR_TIMEOUT_US} -l objc++ -- " + expr,
+                     "-o", "process detach"], capture_output=True, text=True,
+                    timeout=PROVIDER_LLDB_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired as error:
+                raise TaintedProviderError(
+                    f"LLDB did not finish {symbol} in the {name} UI provider within "
+                    f"{PROVIDER_LLDB_TIMEOUT} s") from error
             match = re.search(r"^\(int\) \$\d+ = (-?\d+)$", result.stdout, re.MULTILINE)
             if result.returncode or not match:
                 err_text = result.stderr.strip()
@@ -1066,16 +1097,47 @@ def prepare_provider(spec, library, lldb, *, launch):
         raise RuntimeError(f"The {name} provider did not accept its native layout (state {state})")
 
 
+def restart_tainted_provider(spec, pid):
+    """Replace a provider whose thread state LLDB may have left inconsistent.
+
+    Nothing about such a process can be trusted (ControlCenter kept running
+    with a second NSApplicationMain on its main thread and dropped its hot-key
+    handlers), so it is killed outright and relaunched clean.
+    """
+    get_pid = provider_pid_getter(spec)
+    if not pid or get_pid() != pid:
+        return False
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    for _ in range(50):
+        if get_pid() != pid:
+            break
+        time.sleep(0.1)
+    if spec.restart_on_stop:
+        subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle], check=False, timeout=15)
+    return True
+
+
 def prepare_spec_safely(spec, library, lldb, *, launch):
     """Optional provider layouts must never prevent the island from loading."""
     try:
         return prepare_provider(spec, library, lldb, launch=launch)
+    except TaintedProviderError as error:
+        pid = provider_pid_getter(spec)()
+        restarted = restart_tainted_provider(spec, pid)
+        log(f"Native {spec.name} setup aborted: {error}; "
+            + ("restarted the provider so it runs unmodified" if restarted else "provider already exited"),
+            error=True)
+        return None
     except Exception as error:
         log(f"Native {spec.name} setup skipped: {error}", error=True)
         return None
 
 
-def inject(state, *, force_debugger=False, only_unpatched_providers=False, launch_music=True):
+def inject(state, *, force_debugger=False, only_unpatched_providers=False, launch_music=True,
+           skip_providers=False):
     """Apply the island (required), then the provider layouts (optional).
 
     The caller holds loader.lock. Records what was patched in ``state``.
@@ -1106,6 +1168,8 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
         new_pid = debugger_load(SERVICE, library_path.resolve(), lldb)
     state["menubar"] = process_identity(new_pid)
 
+    if skip_providers:
+        return new_pid
     for spec in PROVIDERS:
         spec_lib = provider_library(library_path, spec)
         get_pid = provider_pid_getter(spec)
@@ -1187,14 +1251,29 @@ def ensure_locked(library_path, state):
     now = time.time()
     for component in MANAGED_COMPONENTS:
         prune_expired_attempts(state, component, now=now)
+    # The island itself never waits: it is a short attach without injected
+    # code. Provider attaches run code in the target and wait for a quiet
+    # system instead of spending their attempts on timeouts.
+    overloaded = system_overloaded()
+    if overloaded:
+        if not state.get("load_deferred"):
+            log("System is under heavy load; deferring UI provider patches until it settles")
+            state["load_deferred"] = True
+    else:
+        state.pop("load_deferred", None)
     menubar = process_identity(menu_bar_agent_pid())
     if menubar and menubar != state.get("menubar"):
         if take_attempt(state, "menubar", now=now):
             log(f"MenuBarAgent {menubar} is not patched; applying")
             try:
-                inject(state, only_unpatched_providers=True, launch_music=False)
+                if overloaded:
+                    inject(state, only_unpatched_providers=True, launch_music=False, skip_providers=True)
+                else:
+                    inject(state, only_unpatched_providers=True, launch_music=False)
             except Exception as error:
                 log(f"MenuBarAgent patch failed: {error}", error=True)
+        return
+    if overloaded:
         return
     for spec in PROVIDERS:
         spec_lib = provider_library(library_path, spec)

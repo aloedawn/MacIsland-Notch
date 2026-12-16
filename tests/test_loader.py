@@ -157,12 +157,14 @@ class MusicProviderTests(unittest.TestCase):
         ):
             self.assertFalse(loader.is_traced(999))
 
-    def prepare(self, statuses, *, enable_rc="0", build=None, env=None):
+    def prepare(self, statuses, *, enable_rc="0", build=None, env=None, hang=False):
         statuses = iter(statuses)
         lldb_commands = []
 
         def execute(argv, **kwargs):
             lldb_commands.append(argv)
+            if hang:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
             joined = " ".join(argv)
             value = next(statuses) if "mi_music_status" in joined else enable_rc
             return subprocess.CompletedProcess(argv, 0, f"(int) $0 = {value}\n", "")
@@ -196,6 +198,46 @@ class MusicProviderTests(unittest.TestCase):
 
     def test_slow_provider_main_queue_is_awaited(self):
         self.assertEqual(self.prepare(["0", "0", "0", "1"]), "123")
+
+    def test_lldb_timeout_marks_the_provider_tainted(self):
+        with self.assertRaisesRegex(loader.TaintedProviderError, "did not finish mi_music_enable"):
+            self.prepare([], hang=True)
+
+    def test_outer_lldb_limit_leaves_room_for_the_injected_call_timeout(self):
+        self.prepare(["1"])
+        enable = " ".join(self.last_lldb_commands[0])
+        self.assertIn(f"-t {loader.PROVIDER_EXPR_TIMEOUT_US} ", enable)
+        self.assertGreater(loader.PROVIDER_LLDB_TIMEOUT, 5 * loader.PROVIDER_EXPR_TIMEOUT_US / 1e6)
+
+    def test_tainted_provider_is_killed_and_relaunched_only_when_needed(self):
+        clock = next(spec for spec in loader.PROVIDERS if spec.name == "clock")
+        for spec, reopened in ((MUSIC_SPEC, False), (clock, True)):
+            with self.subTest(spec=spec.name):
+                pids = iter(["123", "123", "456"])
+                with patch.object(loader, "prepare_provider",
+                                  side_effect=loader.TaintedProviderError("hung")), \
+                     patch.object(loader, f"{spec.name}_pid", side_effect=lambda: next(pids)), \
+                     patch.object(loader.os, "kill") as kill, \
+                     patch.object(loader.subprocess, "run") as run, \
+                     patch.object(loader.time, "sleep"), \
+                     patch("sys.stderr", new=io.StringIO()) as err:
+                    self.assertIsNone(loader.prepare_spec_safely(spec, Path("/x"), "/test/lldb", launch=False))
+                kill.assert_called_once_with(123, loader.signal.SIGKILL)
+                self.assertEqual(run.called, reopened)
+                self.assertIn("restarted the provider", err.getvalue())
+
+    def test_tainted_provider_that_already_restarted_is_left_alone(self):
+        with patch.object(loader, "music_pid", return_value="999"), \
+             patch.object(loader.os, "kill") as kill:
+            self.assertFalse(loader.restart_tainted_provider(MUSIC_SPEC, "123"))
+        kill.assert_not_called()
+
+    def test_ordinary_provider_failure_does_not_restart_it(self):
+        with patch.object(loader, "prepare_provider", side_effect=RuntimeError("rejected")), \
+             patch.object(loader.os, "kill") as kill, \
+             patch("sys.stderr", new=io.StringIO()):
+            self.assertIsNone(loader.prepare_spec_safely(MUSIC_SPEC, Path("/x"), "/test/lldb", launch=False))
+        kill.assert_not_called()
 
     def test_provider_that_never_becomes_ready_fails(self):
         with self.assertRaisesRegex(RuntimeError, "state 0"):
@@ -392,7 +434,8 @@ class StrategyTests(unittest.TestCase):
 
 
 class EnsureTests(unittest.TestCase):
-    def run_ensure(self, state, *, menubar="10@a", music=None, spotlight=None, build=None, music_library=False):
+    def run_ensure(self, state, *, menubar="10@a", music=None, spotlight=None, build=None, music_library=False,
+                   overloaded=False):
         with tempfile.TemporaryDirectory() as scratch:
             library = Path(scratch) / "island.dylib"
             library.touch()
@@ -411,6 +454,7 @@ class EnsureTests(unittest.TestCase):
                      patch.object(loader, "process_identity",
                                   side_effect=lambda pid: {1: menubar, "2": music, "3": spotlight}.get(pid)), \
                      patch.object(loader, "find_lldb", return_value="/test/lldb"), \
+                     patch.object(loader, "system_overloaded", return_value=overloaded), \
                      patch.object(loader, "inject") as inject, \
                      patch.object(loader, "prepare_spec_safely",
                                   side_effect=lambda spec, *a, **k: "2" if spec.name == "music" else "3") as prep, \
@@ -428,6 +472,21 @@ class EnsureTests(unittest.TestCase):
         state, inject, _ = self.run_ensure({"menubar": "9@old"})
         inject.assert_called_once_with(state, only_unpatched_providers=True, launch_music=False)
         self.assertEqual(len(state["menubar_attempts"]), 1)
+
+    def test_heavy_load_patches_the_island_but_defers_providers(self):
+        state, inject, _ = self.run_ensure({"menubar": "9@old"}, overloaded=True)
+        inject.assert_called_once_with(state, only_unpatched_providers=True, launch_music=False,
+                                       skip_providers=True)
+        self.assertTrue(state["load_deferred"])
+
+    def test_heavy_load_spends_no_provider_attempts_and_resumes_when_quiet(self):
+        state, inject, prepare = self.run_ensure({"menubar": "10@a", "music": "1@old"},
+                                                 music="2@b", music_library=True, overloaded=True)
+        prepare.assert_not_called()
+        self.assertNotIn("music_attempts", state)
+        state, _, _ = self.run_ensure(state, music="2@b", music_library=True)
+        self.assertEqual(self.prepared, ["music"])
+        self.assertNotIn("load_deferred", state)
 
     def test_restart_loop_is_paused(self):
         now = loader.time.time()
@@ -823,6 +882,17 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue((m.ROOT / "island.dylib").is_symlink())
         self.assertEqual(os.readlink(m.ROOT / "island.dylib"), str(external_target))
         self.assertEqual(external_target.stat().st_mode & 0o777, 0o600)
+
+
+class LoadTests(unittest.TestCase):
+    def test_overload_threshold_scales_with_cpu_count(self):
+        limit = loader.HIGH_LOAD_PER_CPU * 10
+        self.assertFalse(loader.system_overloaded(load=limit, cpus=10))
+        self.assertTrue(loader.system_overloaded(load=limit + 0.1, cpus=10))
+
+    def test_unreadable_load_average_does_not_block_patching(self):
+        with patch.object(loader.os, "getloadavg", side_effect=OSError):
+            self.assertFalse(loader.system_overloaded())
 
 
 class DiagnosticsAndWatcherTests(unittest.TestCase):
