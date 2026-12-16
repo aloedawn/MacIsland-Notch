@@ -101,6 +101,8 @@ if [[ "$MODE" != --uninstall ]]; then
 
   # @EMBED src/providers/provider-body.S provider-body.S MACISLAND_PROVIDER_BODY_S
 
+  # @EMBED src/providers/call-body.S call-body.S MACISLAND_CALL_BODY_S
+
   # @EMBED src/providers/witness.swift witness.swift MACISLAND_WITNESS_SWIFT
 
   # @EMBED src/providers/music.swift music.swift MACISLAND_MUSIC_SWIFT
@@ -110,6 +112,10 @@ if [[ "$MODE" != --uninstall ]]; then
   # @EMBED src/providers/clock.swift clock.swift MACISLAND_CLOCK_SWIFT
 
   # @EMBED src/providers/banner.swift banner.swift MACISLAND_BANNER_SWIFT
+
+  # @EMBED src/providers/airdrop.swift airdrop.swift MACISLAND_AIRDROP_SWIFT
+
+  # @EMBED src/providers/facetime.swift facetime.swift MACISLAND_FACETIME_SWIFT
 
   # @EMBED src/providers/spotlight.m spotlight.m MACISLAND_SPOTLIGHT_M
 
@@ -139,13 +145,29 @@ if [[ "$MODE" != --uninstall ]]; then
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
     "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
-    "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" \
+    "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
     -Xlinker -undefined -Xlinker dynamic_lookup \
     -Xlinker -install_name -Xlinker @rpath/notch-music.dylib \
     -o "$SCRATCH/notch-music.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-music.dylib"
   /usr/bin/codesign --verify --strict "$SCRATCH/notch-music.dylib"
+  CATALYST_TRIPLE="${TARGET_ARCH}-apple-ios27.2-macabi"
+  SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+  /usr/bin/xcrun clang -target "$CATALYST_TRIPLE" -isysroot "$SDK_PATH" -Wall -Wextra -Werror \
+    -DMACISLAND_CATALYST_PROVIDER -I"$SCRATCH" \
+    -c "$SCRATCH/provider-abi.c" -o "$SCRATCH/provider-abi-call.o"
+  /usr/bin/xcrun clang -target "$CATALYST_TRIPLE" -isysroot "$SDK_PATH" \
+    -c "$SCRATCH/call-body.S" -o "$SCRATCH/call-body.o"
+  /usr/bin/xcrun swiftc -target "$CATALYST_TRIPLE" -sdk "$SDK_PATH" \
+    -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
+    -module-name MacIslandCall \
+    -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
+    "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
+    -o "$SCRATCH/notch-call.dylib"
+  /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"
+  /usr/bin/codesign --verify --strict "$SCRATCH/notch-call.dylib"
   if [[ "$MODE" == --check ]]; then
     /usr/bin/python3 "$SCRATCH/loader.py" --doctor
     echo "Loader syntax, native build, and signature checks passed. No installation or preference changes."

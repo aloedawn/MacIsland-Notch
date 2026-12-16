@@ -62,6 +62,7 @@ class BannerProviderTests(unittest.TestCase):
                     str(PROVIDERS / "music-layout.swift"),
                     str(PROVIDERS / "clock.swift"),
                     str(PROVIDERS / "banner.swift"),
+                    str(PROVIDERS / "airdrop.swift"),
                     str(abi_o), str(body_o),
                     "-Xlinker", "-undefined", "-Xlinker", "dynamic_lookup",
                     "-o", str(dylib),

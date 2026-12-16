@@ -49,24 +49,46 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
     os_unfair_lock_unlock(&MacIslandMaskStateLock);
 
     id blur = unionLayer ? MacIslandActiveMergeBlur(unionLayer) : nil;
+    // Without an active merge blur filter, the union fill renders crisp unblurred
+    // pixels directly and must always keep its own outward bezel fillets. Dropping
+    // shoulders while blur is inactive lets the static 220x38 idle notch cover
+    // hijack shoulder ownership at rest, exposing sharp 90-degree corners whenever
+    // the idle notch bounces wider via CAPresentationModifier on hover.
+    if (!blur) {
+        os_unfair_lock_lock(&MacIslandMaskStateLock);
+        MacIslandNativeMaskObserver *oldPeer = input->_contourPeer;
+        input->_contourPeer = nil;
+        MacIslandNativeMaskObserver *releasePeer =
+            (oldPeer != nil && oldPeer->_desiredHeldBlur != nil) ? oldPeer : nil;
+        os_unfair_lock_unlock(&MacIslandMaskStateLock);
+        if (releasePeer) [releasePeer endVisibilityHold:YES];
+        return NO;
+    }
+
+    CGRect body = (scene && unionLayer)
+        ? [unionLayer convertRect:MacIslandPresentationBodyFrame(input) toLayer:scene]
+        : CGRectZero;
     // The two model layers finish their bounds and position writes separately.
-    // Once the peer is held for this merge filter, the identified material stays
-    // responsible until this same filter hands off. Revalidate ownership, not
-    // model endpoints.
-    if (scene && previous && prevHeldHere && previous.applied && blur != nil) {
+    // Once the peer is held for this merge filter, keep it responsible only while
+    // its live presentation contour actually covers the union fill's contour.
+    if (scene && previous && prevHeldHere && previous.applied) {
         CALayer *heldMaterial = previous.source;
         CAShapeLayer *prevMask = [previous shapeMask];
+        CGRect prevRect = MacIslandPresentationBodyFrame(previous);
         if (heldMaterial && heldMaterial.superlayer == scene &&
             prevMask && heldMaterial.mask == prevMask && !heldMaterial.hidden &&
             heldMaterial.opacity >= 1 && !heldMaterial.contents && !MacIslandLayerHasSublayers(heldMaterial) &&
-            MacIslandIsOpaqueBlack(heldMaterial.backgroundColor)) {
+            MacIslandIsOpaqueBlack(heldMaterial.backgroundColor) &&
+            fabs(CGRectGetMinX(prevRect) - CGRectGetMinX(body)) <= 1 &&
+            fabs(CGRectGetMaxX(prevRect) - CGRectGetMaxX(body)) <= 1 &&
+            fabs(CGRectGetMinY(prevRect) - CGRectGetMinY(body)) <= 1 &&
+            fabs(CGRectGetMaxY(prevRect) - CGRectGetMaxY(body)) <= 1) {
             return YES;
         }
     }
 
     MacIslandNativeMaskObserver *selected = nil;
     if (scene && unionLayer) {
-        CGRect body = [unionLayer convertRect:MacIslandNativeBodyFrame(input) toLayer:scene];
         NSArray<CALayer *> *sublayers = MacIslandCopyLayerSublayers(scene);
         for (CALayer *layer in sublayers) {
             if (layer.superlayer != scene || !MacIslandIsOpaqueBlack(layer.backgroundColor)) continue;
@@ -75,7 +97,7 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
             MacIslandNativeMaskObserver *peer = association;
             CAShapeLayer *peerMask = [peer shapeMask];
             if (!peer.applied || !peerMask || layer.mask != peerMask) continue;
-            CGRect r = MacIslandNativeBodyFrame(peer);
+            CGRect r = MacIslandPresentationBodyFrame(peer);
             // Native material and opaque merge input differ by a backing-pixel inset.
             if (fabs(CGRectGetMinX(r) - CGRectGetMinX(body)) > 1 ||
                 fabs(CGRectGetMaxX(r) - CGRectGetMaxX(body)) > 1 ||
@@ -85,8 +107,8 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
             peer->_mergeInput = input;
             os_unfair_lock_unlock(&MacIslandMaskStateLock);
             if (layer.opacity >= 1 && !layer.contents && !MacIslandLayerHasSublayers(layer) &&
-                (!layer.hidden || (blur && !source.hidden && source.opacity >= 1 &&
-                                    !unionLayer.hidden && unionLayer.opacity >= 1))) {
+                (!layer.hidden || (!source.hidden && source.opacity >= 1 &&
+                                   !unionLayer.hidden && unionLayer.opacity >= 1))) {
                 selected = peer;
                 break;
             }
@@ -94,7 +116,7 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
     }
 
     CALayer *selectedSource = selected ? selected.source : nil;
-    BOOL needHoldSelected = (selected != nil && blur != nil && selectedSource != nil);
+    BOOL needHoldSelected = (selected != nil && selectedSource != nil);
 
     os_unfair_lock_lock(&MacIslandMaskStateLock);
     MacIslandNativeMaskObserver *oldPeer = input->_contourPeer;
@@ -388,7 +410,7 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
                 MacIslandPresentationLayerGeometry(source, &origin, &size, &position, &anchor, &transform);
                 if (isfinite(size.width) && isfinite(size.height) && size.width > 0 && size.height > 0) {
                     CGFloat scaleY = hypot(transform.m21, transform.m22);
-                    CGFloat top = MAX(0, -(position.y - anchor.y * size.height)) / MAX(scaleY, 0.001);
+                    CGFloat top = MAX(0, -(position.y - anchor.y * size.height * scaleY) / MAX(scaleY, 0.001));
                     [CATransaction begin];
                     [CATransaction setDisableActions:YES];
                     maskLayer.bounds = (CGRect){CGPointZero, size};

@@ -164,12 +164,14 @@ ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g")
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
 SPOTLIGHT_EXE = "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI"
 CONTROLCENTER_EXE = "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
+AIRDROP_EXE = "/System/Library/CoreServices/AirDropUI.app/Contents/MacOS/AirDropUI"
+FACETIME_EXE = "/System/Library/CoreServices/MacInCallService.app/Contents/MacOS/MacInCallService"
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_TYPE_X86_64 = 0x01000007
 ARM64E_SUBTYPES = {2: "arm64e", 12: "arm64e.x1"}
@@ -214,6 +216,8 @@ class ProviderSpec:
     launch_on_install: bool = False
     restart_on_stop: bool = False
     stop_notice: Optional[str] = None
+    library_name: str = "notch-music.dylib"
+    container_bundle: Optional[str] = None
 
 
 PROVIDERS = (
@@ -233,6 +237,14 @@ PROVIDERS = (
     ProviderSpec(
         "banner", CONTROLCENTER_EXE, "com.apple.controlcenter", "banner_pid",
     ),
+    ProviderSpec(
+        "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
+    ),
+    ProviderSpec(
+        "facetime", FACETIME_EXE, "com.apple.InCallService", "facetime_pid",
+        library_name="notch-call.dylib",
+        container_bundle="com.apple.InCallService",
+    ),
 )
 MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
 PROVIDER_LOG_TOKENS = (
@@ -241,6 +253,10 @@ PROVIDER_LOG_TOKENS = (
     ("com.apple.campo", "spotlight"),
     ("Siri AI", "spotlight"),
     ("com.apple.controlcenter", "banner"),
+    ("com.apple.sharing.airdropui", "airdrop"),
+    ("AirDropUI", "airdrop"),
+    ("com.apple.InCallService", "facetime"),
+    ("MacInCallService", "facetime"),
 )
 
 
@@ -451,17 +467,22 @@ def installed_library_arches(target_arch=None):
     # type: (Optional[str]) -> Dict[str, Any]
     island_path = Path(LIBRARY)
     provider_path = island_path.with_name("notch-music.dylib")
+    call_path = island_path.with_name("notch-call.dylib")
     island_slices = macho_slices(island_path) if island_path.is_file() else []
     provider_slices = macho_slices(provider_path) if provider_path.is_file() else []
+    call_slices = macho_slices(call_path) if call_path.is_file() else []
     mismatch = False
     if target_arch:
         if island_slices and target_arch not in island_slices:
             mismatch = True
         if provider_slices and target_arch not in provider_slices:
             mismatch = True
+        if call_slices and target_arch not in call_slices:
+            mismatch = True
     return {
         "island": island_slices,
         "provider": provider_slices,
+        "call": call_slices,
         "mismatch": mismatch,
     }
 
@@ -866,8 +887,78 @@ def banner_pid():
     return provider_pid(CONTROLCENTER_EXE)
 
 
+def airdrop_pid():
+    return provider_pid(AIRDROP_EXE)
+
+
+def facetime_pid():
+    return provider_pid(FACETIME_EXE)
+
+
 def provider_pid_getter(spec):
     return globals()[spec.pid_getter_name]
+
+
+def provider_library(base_library, spec):
+    return Path(base_library).with_name(spec.library_name)
+
+
+def provider_container_library(spec):
+    if not spec.container_bundle:
+        return None
+    return (
+        Path.home()
+        / "Library/Containers"
+        / spec.container_bundle
+        / "Data/Library/MacIsland"
+        / spec.library_name
+    )
+
+
+def stage_provider_library(spec, library):
+    """Mirror a trusted provider dylib into a sandboxed app's container if needed."""
+    target = provider_container_library(spec)
+    if target is None:
+        return library
+    container_lib_dir = target.parent.parent
+    info = container_lib_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unexpected sandbox container directory: {container_lib_dir}")
+    target_dir = target.parent
+    if target_dir.exists() or target_dir.is_symlink():
+        dir_info = target_dir.lstat()
+        if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid() or dir_info.st_mode & 0o022:
+            raise RuntimeError(f"Untrusted container library directory: {target_dir}")
+    else:
+        target_dir.mkdir(mode=0o700)
+        target_dir.chmod(0o700)
+    source_bytes = library.read_bytes()
+    needs_write = True
+    if target.exists() and not target.is_symlink():
+        t_info = target.lstat()
+        if (
+            stat.S_ISREG(t_info.st_mode)
+            and t_info.st_uid == os.getuid()
+            and not (t_info.st_mode & 0o022)
+            and t_info.st_size == len(source_bytes)
+            and target.read_bytes() == source_bytes
+        ):
+            needs_write = False
+    if needs_write:
+        staged = target.with_name(target.name + ".next")
+        staged.unlink(missing_ok=True)
+        try:
+            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+            try:
+                os.write(fd, source_bytes)
+            finally:
+                os.close(fd)
+            staged.chmod(0o755)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+    require_trusted_library(target)
+    return target
 
 
 def available_provider_pid(pid, get_pid):
@@ -877,7 +968,7 @@ def available_provider_pid(pid, get_pid):
         raise RuntimeError("The UI provider is already being debugged")
 
 
-def stop_managed_provider(library, get_pid):
+def stop_managed_provider(library, get_pid, extra_libraries=()):
     """Unmap our old provider code before replacing it or restoring a backup."""
     pid = get_pid()
     if pid is None:
@@ -888,7 +979,8 @@ def stop_managed_provider(library, get_pid):
         if get_pid() != pid:
             return False
         raise
-    if not has_library_mapping(mapped, library):
+    candidates = [library, *(lib for lib in extra_libraries if lib is not None)]
+    if not any(has_library_mapping(mapped, candidate) for candidate in candidates):
         return False
     available_provider_pid(pid, get_pid)
     try:
@@ -905,7 +997,9 @@ def stop_managed_provider(library, get_pid):
 def stop_all_providers(library):
     stopped = []
     for spec in PROVIDERS:
-        if stop_managed_provider(library, provider_pid_getter(spec)):
+        container_lib = provider_container_library(spec)
+        extras = (container_lib,) if container_lib is not None else ()
+        if stop_managed_provider(provider_library(library, spec), provider_pid_getter(spec), extra_libraries=extras):
             stopped.append(spec.name)
             if spec.restart_on_stop:
                 subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle],
@@ -936,9 +1030,10 @@ def prepare_provider(spec, library, lldb, *, launch):
     if not lldb:
         raise RuntimeError(f"LLDB is required for the native {name} layout")
 
+    load_library = stage_provider_library(spec, library)
     allow_unverified = allow_unverified_build()
     # Encode the filesystem bytes, including spaces and quotes, as a C literal.
-    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(library)) + '"'
+    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(load_library)) + '"'
     # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
     # with explicit LLDB call-result casts avoid compiling @import Darwin against
     # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
@@ -1075,15 +1170,15 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
 
     if skip_providers:
         return new_pid
-    provider_lib = library_path.with_name("notch-music.dylib")
     for spec in PROVIDERS:
+        spec_lib = provider_library(library_path, spec)
         get_pid = provider_pid_getter(spec)
         current_id = process_identity(get_pid()) if only_unpatched_providers else None
         if only_unpatched_providers and current_id and current_id == state.get(spec.name):
             state[spec.name] = current_id
         else:
             launch = launch_music if spec.launch_on_install else False
-            patched = prepare_spec_safely(spec, provider_lib, lldb, launch=launch)
+            patched = prepare_spec_safely(spec, spec_lib, lldb, launch=launch)
             state[spec.name] = process_identity(patched)
     return new_pid
 
@@ -1178,10 +1273,12 @@ def ensure_locked(library_path, state):
             except Exception as error:
                 log(f"MenuBarAgent patch failed: {error}", error=True)
         return
-    library = library_path.with_name("notch-music.dylib")
-    if overloaded or not library.is_file():
+    if overloaded:
         return
     for spec in PROVIDERS:
+        spec_lib = provider_library(library_path, spec)
+        if not spec_lib.is_file():
+            continue
         try:
             identity = process_identity(provider_pid_getter(spec)())
         except Exception:
@@ -1191,7 +1288,7 @@ def ensure_locked(library_path, state):
             continue
         log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
         lldb = find_lldb(required=False)
-        pid = prepare_spec_safely(spec, library, lldb, launch=False)
+        pid = prepare_spec_safely(spec, spec_lib, lldb, launch=False)
         state[spec.name] = process_identity(pid)
 
 
@@ -1872,13 +1969,13 @@ def main():
                         if spec.stop_notice and spec.name in stopped:
                             print(spec.stop_notice, flush=True)
             elif args.music_only:
-                provider_lib = library_path.with_name("notch-music.dylib")
                 lldb = find_lldb()
                 for spec in PROVIDERS:
+                    spec_lib = provider_library(library_path, spec)
                     # Music is the primary provider here: report its failure.
                     launch = spec.launch_on_install
-                    pid = (prepare_provider(spec, provider_lib, lldb, launch=launch) if spec.name == "music"
-                           else prepare_spec_safely(spec, provider_lib, lldb, launch=launch))
+                    pid = (prepare_provider(spec, spec_lib, lldb, launch=launch) if spec.name == "music"
+                           else prepare_spec_safely(spec, spec_lib, lldb, launch=launch))
                     state[spec.name] = process_identity(pid)
             else:
                 inject(state, force_debugger=args.debugger)
@@ -1923,7 +2020,13 @@ PREFERENCES = [
 ]
 FILES = {'island.dylib': ROOT / 'island.dylib', 'loader.py': ROOT / 'loader.py', 'agent.plist': AGENT}
 MUSIC = ROOT / 'notch-music.dylib'
+CALL = ROOT / 'notch-call.dylib'
+CALL_CONTAINER_COPY = (
+    Path.home() / 'Library/Containers/com.apple.InCallService/Data/Library/MacIsland/notch-call.dylib'
+)
 FILES[MUSIC.name] = MUSIC
+FILES[CALL.name] = CALL
+PROVIDER_LIBS = (MUSIC, CALL)
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
                                       'loader-state.json', 'loader-state.json.next',
                                       ALLOW_UNVERIFIED_FILE.name)]
@@ -2019,17 +2122,22 @@ def replace_file(source, destination, mode):
 def save_original():
     if STATE.is_file():
         state = plistlib.loads(STATE.read_bytes())
-        if MUSIC.name not in state['files']:
-            if path_entry_exists(MUSIC):
-                raise RuntimeError(f'Unmanaged music library exists: {MUSIC}')
-            state['files'][MUSIC.name] = {'existed': False, 'mode': 0o755}
+        changed = False
+        for extra in PROVIDER_LIBS:
+            if extra.name not in state['files']:
+                if path_entry_exists(extra):
+                    raise RuntimeError(f'Unmanaged provider library exists: {extra}')
+                state['files'][extra.name] = {'existed': False, 'mode': 0o755}
+                changed = True
+        if changed:
             temporary = BACKUP / 'state.next'
             temporary.write_bytes(plistlib.dumps(state))
             temporary.chmod(0o600)
             temporary.replace(STATE)
         return state
-    if path_entry_exists(MUSIC):
-        raise RuntimeError(f'Unmanaged music library exists: {MUSIC}')
+    for extra in PROVIDER_LIBS:
+        if path_entry_exists(extra):
+            raise RuntimeError(f'Unmanaged provider library exists: {extra}')
     if BACKUP.exists():
         raise RuntimeError(f'Incomplete backup exists: {BACKUP}; refusing to overwrite it')
     state = {'version': 1, 'files': {}, 'preferences': [],
@@ -2064,9 +2172,9 @@ def preferred_loader_script():
 
 
 def _stop_installed_providers(*, required=True, check_state=None):
-    if check_state is not None and MUSIC.name not in check_state['files']:
+    if check_state is not None and not any(lib.name in check_state['files'] for lib in PROVIDER_LIBS):
         return False
-    if not MUSIC.is_file():
+    if not any(lib.is_file() for lib in PROVIDER_LIBS):
         return False
     script = preferred_loader_script()
     if not script.is_file():
@@ -2120,6 +2228,12 @@ def restore_original(state, stopped_spotlight=False):
         # States written by earlier versions do not list newer auxiliary files.
         if not state['auxiliary_existed'].get(path.name, False):
             path.unlink(missing_ok=True)
+    if CALL_CONTAINER_COPY.is_file() or CALL_CONTAINER_COPY.is_symlink():
+        CALL_CONTAINER_COPY.unlink(missing_ok=True)
+        try:
+            CALL_CONTAINER_COPY.parent.rmdir()
+        except OSError:
+            pass
 
 
 def sync_allow_unverified_file(enabled=None):
@@ -2229,6 +2343,7 @@ def install():
         replace_file(SOURCE / 'island.dylib', ROOT / 'island.dylib', 0o755)
         replace_file(SOURCE / 'loader.py', ROOT / 'loader.py', 0o644)
         replace_file(SOURCE / MUSIC.name, MUSIC, 0o755)
+        replace_file(SOURCE / CALL.name, CALL, 0o755)
         sync_allow_unverified_file()
         for domain, key, value in active_preferences():
             write_preference(domain, key, {'present': True, 'value': value})
@@ -2672,6 +2787,7 @@ __attribute__((visibility("hidden"))) BOOL MacIslandIsOpaqueBlack(CGColorRef col
 __attribute__((visibility("hidden"))) void MacIslandUpdateScreenGeometry(void);
 __attribute__((visibility("hidden"))) NSDictionary *MacIslandScreenLayoutForLayer(CALayer *layer);
 __attribute__((visibility("hidden"))) CGRect MacIslandNativeBodyFrame(MacIslandNativeMaskObserver *observer);
+__attribute__((visibility("hidden"))) CGRect MacIslandPresentationBodyFrame(MacIslandNativeMaskObserver *observer);
 __attribute__((visibility("hidden"))) BOOL MacIslandIsNotchBackground(CALayer *layer, MacIslandNativeMaskObserver *observer);
 __attribute__((visibility("hidden"))) CGFloat MacIslandNativeSceneEdgeCompensation(CALayer *layer);
 __attribute__((visibility("hidden"))) NSArray<CALayer *> *MacIslandCopyLayerSublayers(CALayer *layer);
@@ -3811,7 +3927,64 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
                          [after[@"trailing"] doubleValue] - [before[@"trailing"] doubleValue];
         CGFloat extraY = [after[@"top"] doubleValue] - [before[@"top"] doubleValue];
         NSSize minimum = native.minimum.sizeValue, maximum = native.maximum.sizeValue;
-        if (policy.extendsBelow && family == 0 && activitySummary.present) {
+        if (policy.extendsBelow && family == 0 && airDropScene) {
+            // AirDropUI's ObstructionClearingWidthLayout sizes vertical incoming share
+            // and failure cards to 274pt (224pt content + 25pt horizontal margins), so
+            // forcing the generic 384pt wing-activity floor leaves 55pt of empty black
+            // platter per side. Keep a snug 274pt floor (with >=27pt shoulders outside
+            // the notch) while preserving the 569pt ceiling for horizontal progress views.
+            // Evaluate before generic activitySummary.present because AirDropUI's
+            // AirDropActivityAttributes Live Activity scenes carry ActivityMetricsRequest.
+            CGFloat width = MAX(MacIslandAirDropCardWidth,
+                                policy.notchWidth + MacIslandAirDropShoulderSpan);
+            CGFloat floor = MAX(minimum.width + extraX, MIN(width, policy.centeredDisplayWidth));
+            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
+            if (activitySummary.present) {
+                ceiling = MIN(MAX(ceiling, activitySummary.patchedExpandedMaxW), policy.centeredDisplayWidth);
+            }
+            minimum.width = floor;
+            if (isfinite(maximum.width)) {
+                maximum.width = MAX(maximum.width + extraX, MAX(minimum.width, ceiling));
+            }
+            CGFloat minExpandedH = rect.size.height + MacIslandAirDropObstructionClearance + 8.0;
+            if (activitySummary.present) {
+                minExpandedH = MAX(minExpandedH, activitySummary.patchedExpandedMinH);
+            }
+            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
+            if (isfinite(maximum.height)) {
+                CGFloat maxExpandedH = activitySummary.present
+                    ? MAX(minimum.height, activitySummary.patchedExpandedMaxH)
+                    : minimum.height;
+                maximum.height = MAX(maximum.height, maxExpandedH);
+            }
+        } else if (policy.extendsBelow && family == 0 && screenRecordingScene) {
+            // screencaptureui frames IntegratedContentView from minimumSize directly
+            // (max(min.width, 260) x max(min.height, 60)) and sizes its StopButton as a
+            // square expandedHeight() x expandedHeight(). Reserve 100pt per wing beside
+            // the notch and keep native expanded height (no extraY) so controls fit cleanly.
+            // Evaluate before generic activitySummary.present for Live Activity scenes.
+            CGFloat width = policy.notchWidth + MacIslandScreenRecordingWingSpan;
+            CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
+            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
+            if (activitySummary.present) {
+                ceiling = MIN(MAX(ceiling, activitySummary.patchedExpandedMaxW), policy.centeredDisplayWidth);
+            }
+            minimum.width = floor;
+            if (isfinite(maximum.width)) {
+                maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
+            }
+            CGFloat minExpandedH = rect.size.height + 8.0;
+            if (activitySummary.present) {
+                minExpandedH = MAX(minExpandedH, activitySummary.patchedExpandedMinH);
+            }
+            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
+            if (isfinite(maximum.height)) {
+                CGFloat maxExpandedH = activitySummary.present
+                    ? MAX(minimum.height, activitySummary.patchedExpandedMaxH)
+                    : minimum.height;
+                maximum.height = MAX(maximum.height, maxExpandedH);
+            }
+        } else if (policy.extendsBelow && family == 0 && activitySummary.present) {
             // ActivityKit / WidgetRenderer_Activities scenes render Jindo wings from
             // y=0 around SystemApertureMetricsRequest.obstructionSize rather than
             // below elementViewLayoutMargins.top. Match the rewritten Jindo width
@@ -3829,42 +4002,6 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
             minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
             if (isfinite(maximum.height)) {
                 maximum.height = MAX(maximum.height, MAX(minimum.height, activitySummary.patchedExpandedMaxH));
-            }
-        } else if (policy.extendsBelow && family == 0 && airDropScene) {
-            // AirDropUI's ObstructionClearingWidthLayout sizes vertical incoming share
-            // and failure cards to 274pt (224pt content + 25pt horizontal margins), so
-            // forcing the generic 384pt wing-activity floor leaves 55pt of empty black
-            // platter per side. Keep a snug 274pt floor (with >=27pt shoulders outside
-            // the notch) while preserving the 569pt ceiling for horizontal progress views.
-            CGFloat width = MAX(MacIslandAirDropCardWidth,
-                                policy.notchWidth + MacIslandAirDropShoulderSpan);
-            CGFloat floor = MAX(minimum.width + extraX, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width + extraX, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = rect.size.height + MacIslandAirDropObstructionClearance + 8.0;
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                maximum.height = MAX(maximum.height, minimum.height);
-            }
-        } else if (policy.extendsBelow && family == 0 && screenRecordingScene) {
-            // screencaptureui frames IntegratedContentView from minimumSize directly
-            // (max(min.width, 260) x max(min.height, 60)) and sizes its StopButton as a
-            // square expandedHeight() x expandedHeight(). Reserve 100pt per wing beside
-            // the notch and keep native expanded height (no extraY) so controls fit cleanly.
-            CGFloat width = policy.notchWidth + MacIslandScreenRecordingWingSpan;
-            CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = rect.size.height + 8.0;
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                maximum.height = MAX(maximum.height, minimum.height);
             }
         } else {
             minimum.width += extraX;
@@ -4668,6 +4805,27 @@ CGRect MacIslandNativeBodyFrame(MacIslandNativeMaskObserver *observer) {
     return CGRectOffset(frame, observer.nativePosition.x, observer.nativePosition.y);
 }
 
+CGRect MacIslandPresentationBodyFrame(MacIslandNativeMaskObserver *observer) {
+    CALayer *layer = observer.source;
+    if (!layer) return CGRectZero;
+    CGPoint origin, position, anchor;
+    CGSize size;
+    CATransform3D transform;
+    MacIslandPresentationLayerGeometry(layer, &origin, &size, &position, &anchor, &transform);
+    MacIslandPaintExtensions ext = MacIslandObserverPaintExtensions(observer);
+    CGSize nativeSize = CGSizeMake(
+        MAX(0, size.width - 2 * ext.horizontalFlare),
+        MAX(0, size.height - (ext.topExtension + 2 * ext.pixelInset + ext.bottomExtension)));
+    CGPoint nativePos = CGPointMake(
+        position.x - (2 * anchor.x - 1) * ext.horizontalFlare,
+        position.y - ((anchor.y - 1) * ext.topExtension + (2 * anchor.y - 1) * ext.pixelInset +
+                      anchor.y * ext.bottomExtension));
+    CGRect box = CGRectMake(-anchor.x * nativeSize.width, -anchor.y * nativeSize.height,
+                            nativeSize.width, nativeSize.height);
+    CGRect frame = CGRectApplyAffineTransform(box, CATransform3DGetAffineTransform(transform));
+    return CGRectOffset(frame, nativePos.x, nativePos.y);
+}
+
 BOOL MacIslandIsNotchBackground(CALayer *layer, MacIslandNativeMaskObserver *observer) {
     // Include the native rim, shadow, and transparent clipping containers.
     // The latter clip the animated hover highlight: retaining their native
@@ -5297,24 +5455,46 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
     os_unfair_lock_unlock(&MacIslandMaskStateLock);
 
     id blur = unionLayer ? MacIslandActiveMergeBlur(unionLayer) : nil;
+    // Without an active merge blur filter, the union fill renders crisp unblurred
+    // pixels directly and must always keep its own outward bezel fillets. Dropping
+    // shoulders while blur is inactive lets the static 220x38 idle notch cover
+    // hijack shoulder ownership at rest, exposing sharp 90-degree corners whenever
+    // the idle notch bounces wider via CAPresentationModifier on hover.
+    if (!blur) {
+        os_unfair_lock_lock(&MacIslandMaskStateLock);
+        MacIslandNativeMaskObserver *oldPeer = input->_contourPeer;
+        input->_contourPeer = nil;
+        MacIslandNativeMaskObserver *releasePeer =
+            (oldPeer != nil && oldPeer->_desiredHeldBlur != nil) ? oldPeer : nil;
+        os_unfair_lock_unlock(&MacIslandMaskStateLock);
+        if (releasePeer) [releasePeer endVisibilityHold:YES];
+        return NO;
+    }
+
+    CGRect body = (scene && unionLayer)
+        ? [unionLayer convertRect:MacIslandPresentationBodyFrame(input) toLayer:scene]
+        : CGRectZero;
     // The two model layers finish their bounds and position writes separately.
-    // Once the peer is held for this merge filter, the identified material stays
-    // responsible until this same filter hands off. Revalidate ownership, not
-    // model endpoints.
-    if (scene && previous && prevHeldHere && previous.applied && blur != nil) {
+    // Once the peer is held for this merge filter, keep it responsible only while
+    // its live presentation contour actually covers the union fill's contour.
+    if (scene && previous && prevHeldHere && previous.applied) {
         CALayer *heldMaterial = previous.source;
         CAShapeLayer *prevMask = [previous shapeMask];
+        CGRect prevRect = MacIslandPresentationBodyFrame(previous);
         if (heldMaterial && heldMaterial.superlayer == scene &&
             prevMask && heldMaterial.mask == prevMask && !heldMaterial.hidden &&
             heldMaterial.opacity >= 1 && !heldMaterial.contents && !MacIslandLayerHasSublayers(heldMaterial) &&
-            MacIslandIsOpaqueBlack(heldMaterial.backgroundColor)) {
+            MacIslandIsOpaqueBlack(heldMaterial.backgroundColor) &&
+            fabs(CGRectGetMinX(prevRect) - CGRectGetMinX(body)) <= 1 &&
+            fabs(CGRectGetMaxX(prevRect) - CGRectGetMaxX(body)) <= 1 &&
+            fabs(CGRectGetMinY(prevRect) - CGRectGetMinY(body)) <= 1 &&
+            fabs(CGRectGetMaxY(prevRect) - CGRectGetMaxY(body)) <= 1) {
             return YES;
         }
     }
 
     MacIslandNativeMaskObserver *selected = nil;
     if (scene && unionLayer) {
-        CGRect body = [unionLayer convertRect:MacIslandNativeBodyFrame(input) toLayer:scene];
         NSArray<CALayer *> *sublayers = MacIslandCopyLayerSublayers(scene);
         for (CALayer *layer in sublayers) {
             if (layer.superlayer != scene || !MacIslandIsOpaqueBlack(layer.backgroundColor)) continue;
@@ -5323,7 +5503,7 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
             MacIslandNativeMaskObserver *peer = association;
             CAShapeLayer *peerMask = [peer shapeMask];
             if (!peer.applied || !peerMask || layer.mask != peerMask) continue;
-            CGRect r = MacIslandNativeBodyFrame(peer);
+            CGRect r = MacIslandPresentationBodyFrame(peer);
             // Native material and opaque merge input differ by a backing-pixel inset.
             if (fabs(CGRectGetMinX(r) - CGRectGetMinX(body)) > 1 ||
                 fabs(CGRectGetMaxX(r) - CGRectGetMaxX(body)) > 1 ||
@@ -5333,8 +5513,8 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
             peer->_mergeInput = input;
             os_unfair_lock_unlock(&MacIslandMaskStateLock);
             if (layer.opacity >= 1 && !layer.contents && !MacIslandLayerHasSublayers(layer) &&
-                (!layer.hidden || (blur && !source.hidden && source.opacity >= 1 &&
-                                    !unionLayer.hidden && unionLayer.opacity >= 1))) {
+                (!layer.hidden || (!source.hidden && source.opacity >= 1 &&
+                                   !unionLayer.hidden && unionLayer.opacity >= 1))) {
                 selected = peer;
                 break;
             }
@@ -5342,7 +5522,7 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
     }
 
     CALayer *selectedSource = selected ? selected.source : nil;
-    BOOL needHoldSelected = (selected != nil && blur != nil && selectedSource != nil);
+    BOOL needHoldSelected = (selected != nil && selectedSource != nil);
 
     os_unfair_lock_lock(&MacIslandMaskStateLock);
     MacIslandNativeMaskObserver *oldPeer = input->_contourPeer;
@@ -5636,7 +5816,7 @@ static BOOL hasOpaqueContourPeer(MacIslandNativeMaskObserver *input) {
                 MacIslandPresentationLayerGeometry(source, &origin, &size, &position, &anchor, &transform);
                 if (isfinite(size.width) && isfinite(size.height) && size.width > 0 && size.height > 0) {
                     CGFloat scaleY = hypot(transform.m21, transform.m22);
-                    CGFloat top = MAX(0, -(position.y - anchor.y * size.height)) / MAX(scaleY, 0.001);
+                    CGFloat top = MAX(0, -(position.y - anchor.y * size.height * scaleY) / MAX(scaleY, 0.001));
                     [CATransaction begin];
                     [CATransaction setDisableActions:YES];
                     maskLayer.bounds = (CGRect){CGPointZero, size};
@@ -7033,6 +7213,16 @@ void mi_store_optional_tag(void *enum_addr, unsigned which_case, const void *wra
 }
 #endif
 
+#ifdef MACISLAND_CATALYST_PROVIDER
+extern void mi_facetime_body(void);
+
+static void (*const mi_witness_entries[1])(void) = {
+    mi_facetime_body,
+};
+
+__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[1];
+#define MI_WITNESS_ENTRY_COUNT 1u
+#else
 extern void mi_surface_body(void);
 extern void mi_clock_body_1(void);
 extern void mi_clock_body_2(void);
@@ -7041,8 +7231,10 @@ extern void mi_clock_body_4(void);
 extern void mi_clock_body_5(void);
 extern void mi_clock_body_6(void);
 extern void mi_banner_body(void);
+extern void mi_airdrop_body(void);
+extern void mi_airdrop_platter_body(void);
 
-static void (*const mi_witness_entries[8])(void) = {
+static void (*const mi_witness_entries[10])(void) = {
     mi_surface_body,
     mi_clock_body_1,
     mi_clock_body_2,
@@ -7051,12 +7243,16 @@ static void (*const mi_witness_entries[8])(void) = {
     mi_clock_body_5,
     mi_clock_body_6,
     mi_banner_body,
+    mi_airdrop_body,
+    mi_airdrop_platter_body,
 };
 
-__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[8];
+__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[10];
+#define MI_WITNESS_ENTRY_COUNT 10u
+#endif
 
 uintptr_t mi_prepare_witness_body(uint32_t index, uintptr_t *slot, uint32_t discriminator) {
-    if (index >= 8) return 0;
+    if (index >= MI_WITNESS_ENTRY_COUNT) return 0;
     void (*entry)(void) = mi_witness_entries[index];
 #if __has_feature(ptrauth_calls)
     uintptr_t context = ptrauth_blend_discriminator(slot, discriminator);
@@ -7126,7 +7322,32 @@ MI_CLOCK_TRAMPOLINE _mi_clock_body_4, 4, 32
 MI_CLOCK_TRAMPOLINE _mi_clock_body_5, 5, 40
 MI_CLOCK_TRAMPOLINE _mi_clock_body_6, 6, 48
 MI_WITNESS_TRAMPOLINE _mi_banner_body, 56, _mi_banner_body_result
+MI_WITNESS_TRAMPOLINE _mi_airdrop_body, 64, _mi_airdrop_body_result
+MI_WITNESS_TRAMPOLINE _mi_airdrop_platter_body, 72, _mi_airdrop_platter_body_result
 MACISLAND_PROVIDER_BODY_S
+
+  cat > "$SCRATCH/call-body.S" <<'MACISLAND_CALL_BODY_S'
+.text
+
+.p2align 2
+.globl _mi_facetime_body
+_mi_facetime_body:
+    pacibsp
+    stp x20, x19, [sp, #-32]!
+    stp x29, x30, [sp, #16]
+    add x29, sp, #16
+    mov x19, x8
+    adrp x16, _mi_saved_bodies@PAGE
+    add x16, x16, _mi_saved_bodies@PAGEOFF
+    ldr x16, [x16, #0]
+    blraaz x16
+    mov x0, x20
+    mov x1, x19
+    bl _mi_facetime_body_result
+    ldp x29, x30, [sp, #16]
+    ldp x20, x19, [sp], #32
+    retab
+MACISLAND_CALL_BODY_S
 
   cat > "$SCRATCH/witness.swift" <<'MACISLAND_WITNESS_SWIFT'
 import AppKit
@@ -8825,6 +9046,1056 @@ func installBannerPatches() -> Int32 {
 #endif
 MACISLAND_BANNER_SWIFT
 
+  cat > "$SCRATCH/airdrop.swift" <<'MACISLAND_AIRDROP_SWIFT'
+import AppKit
+import Darwin
+import SwiftUI
+import os
+
+// Compact Wing-Split layout (416 x 152pt on a 220 x 38pt notch) for AirDropUI's
+// AirDropModernReadyForOpenView ("Received N photos" card with Show in Finder / Open):
+//  1. AirDropPlatter wraps AirDropModernReadyForOpenView in PlatterEnvironmentModifier
+//     with a hardcoded 274pt (or 234pt) jindoLayoutMaxWidth. Widening that frame to
+//     notchWidth + 196pt (98pt per wing = 16pt padding + 70pt thumbnail + 12pt notch
+//     clearance) places the 34pt AirDrop icon cleanly in the left wing and the 70x70
+//     preview thumbnail cleanly in the right wing, while Apple's own stacked title and
+//     subtitle already begin at y = 53pt (15pt below the 38pt physical notch).
+//  2. If AirDropModernReadyForOpenView takes its horizontal single-row branch (tag == 1,
+//     where text sits next to the icon at y = 16pt) or if AirDropPlatter did not widen
+//     (e.g. multi-monitor focus on an external display while the card renders on the
+//     notched screen), fall back to lifting top padding to notchHeight + 12pt so text
+//     never clips behind the camera housing.
+private let airDropPlatterMangle = "9AirDropUI14AirDropPlatterV"
+private let airDropReadyForOpenMangle = "9AirDropUI29AirDropModernReadyForOpenViewV"
+private let airDropObstructionClearance: CGFloat = 16
+// 2 * (16pt outer padding + 70pt preview thumbnail + 12pt notch clearance) = 196pt -> 416pt on 220pt notch.
+let airDropCompactWingSpan: CGFloat = 196
+private let airDropReadiness = OSAllocatedUnfairLock<Int32>(initialState: 0)
+private let airDropLastPlatterWidth = OSAllocatedUnfairLock<CGFloat>(initialState: 0)
+
+private struct AirDropTagCheck {
+  let offset: Int
+  let expected: UInt8
+}
+
+private struct AirDropPlatterPatchPlan {
+  let tagChecks: [AirDropTagCheck]
+  let isHostedInJindoOffset: Int
+  let maxWidthOffset: Int
+}
+
+private struct AirDropReadyPatchPlan {
+  let obsSizeEnvOffset: Int
+  let hostedInJindoOffset: Int
+  let outerTagOffset: Int
+  let innerHStackTagOffset: Int
+  let edgesOffset: Int
+  let insetsOffset: Int
+}
+
+private nonisolated(unsafe) var airDropPlatterPlan: AirDropPlatterPatchPlan?
+private nonisolated(unsafe) var airDropReadyPlan: AirDropReadyPatchPlan?
+private nonisolated(unsafe) var airDropInstalledSlots: [(UnsafeMutablePointer<UInt>, UInt, UInt)] = []
+private nonisolated(unsafe) var airDropPlatterHandler:
+  ((UnsafeRawPointer, UnsafeMutableRawPointer) -> Void)?
+private nonisolated(unsafe) var airDropReadyHandler:
+  ((UnsafeRawPointer, UnsafeMutableRawPointer) -> Void)?
+
+private func screenNotchMetrics(_ screen: NSScreen) -> (width: CGFloat, height: CGFloat, centeredDisplayWidth: CGFloat)? {
+  guard screen.safeAreaInsets.top > 0,
+    let left = screen.auxiliaryTopLeftArea,
+    let right = screen.auxiliaryTopRightArea
+  else { return nil }
+  let width = right.minX - left.maxX
+  guard width > 0 else { return nil }
+  let mid = (left.maxX + right.minX) * 0.5
+  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
+  guard centeredWidth > 0 else { return nil }
+  return (width, screen.safeAreaInsets.top, centeredWidth)
+}
+
+// Match the screen currently hosting the active menu bar / Live Activity:
+// if NSScreen.main is an external non-notched display, return nil so AirDrop
+// keeps Apple's native 274pt width on that external monitor.
+private func activeAirDropPlatterNotch() -> (width: CGFloat, height: CGFloat, centeredDisplayWidth: CGFloat)? {
+  if let main = NSScreen.main {
+    return screenNotchMetrics(main)
+  }
+  if let first = NSScreen.screens.first {
+    return screenNotchMetrics(first)
+  }
+  return nil
+}
+
+func matchAirDropNotch(obstructionSize: CGSize, notchSizes: [CGSize]) -> CGSize? {
+  guard obstructionSize.width > 0, obstructionSize.height > 0 else { return nil }
+  for notch in notchSizes {
+    guard notch.width > 0, notch.height > 0 else { continue }
+    guard abs(notch.width - obstructionSize.width) <= 4 else { continue }
+    // Accept both canonical obstruction height (notchHeight + 2) and AirDrop's
+    // clearance-extended published obstruction height (notchHeight + 2 + 16).
+    if abs(notch.height - obstructionSize.height) <= 4
+      || abs((notch.height + airDropObstructionClearance) - obstructionSize.height) <= 4
+    {
+      return notch
+    }
+  }
+  return nil
+}
+
+private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
+  let notches = NSScreen.screens.compactMap { screen -> CGSize? in
+    guard let m = screenNotchMetrics(screen) else { return nil }
+    return CGSize(width: m.width, height: m.height)
+  }
+  return matchAirDropNotch(obstructionSize: obstructionSize, notchSizes: notches)
+}
+
+func compactAirDropTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {
+  min(notchWidth + airDropCompactWingSpan, centeredDisplayWidth)
+}
+
+private func resolveDynamicPath(
+  _ root: Any.Type, _ names: [String], baseOffset: Int = 0
+) -> (offset: Int, type: Any.Type)? {
+  var current = root
+  var offset = baseOffset
+  for name in names {
+    guard let (childOffset, childType) = fieldInfo(current, name) else { return nil }
+    offset += childOffset
+    current = childType
+  }
+  return (offset, current)
+}
+
+private func resolveAirDropPlatterPlan(
+  _ type: Any.Type, baseOffset: Int, totalSize: Int, checks: [AirDropTagCheck]
+) -> AirDropPlatterPatchPlan? {
+  let reflected = String(reflecting: type)
+  if reflected.hasPrefix("SwiftUI._ConditionalContent<") {
+    let branches = genericTypeArguments(type, count: 2)
+    let condSize = typeLayoutSize(type)
+    let payloadSize = max(typeLayoutSize(branches[0]), typeLayoutSize(branches[1]))
+    let tagOff = baseOffset + payloadSize
+    guard condSize == payloadSize + 1, tagOff >= 0, tagOff + 1 <= totalSize else { return nil }
+    if let found = resolveAirDropPlatterPlan(
+      branches[0], baseOffset: baseOffset, totalSize: totalSize,
+      checks: checks + [AirDropTagCheck(offset: tagOff, expected: 0)])
+    {
+      return found
+    }
+    return resolveAirDropPlatterPlan(
+      branches[1], baseOffset: baseOffset, totalSize: totalSize,
+      checks: checks + [AirDropTagCheck(offset: tagOff, expected: 1)])
+  }
+  guard reflected.hasPrefix("SwiftUI.ModifiedContent<"),
+    let contentField = fieldInfo(type, "content"),
+    String(reflecting: contentField.1) == "AirDropUI.AirDropModernReadyForOpenView",
+    let modField = fieldInfo(type, "modifier"),
+    String(reflecting: modField.1) == "AirDropUI.PlatterEnvironmentModifier",
+    let hostedField = fieldInfo(modField.1, "isHostedInJindo"), hostedField.1 == Bool.self,
+    let maxWField = fieldInfo(modField.1, "jindoLayoutMaxWidth"), maxWField.1 == CGFloat.self
+  else { return nil }
+
+  let hostedOff = baseOffset + modField.0 + hostedField.0
+  let maxWOff = baseOffset + modField.0 + maxWField.0
+  guard hostedOff >= 0, hostedOff + MemoryLayout<Bool>.size <= totalSize,
+    maxWOff >= 0, maxWOff % MemoryLayout<CGFloat>.alignment == 0,
+    maxWOff + MemoryLayout<CGFloat>.size <= totalSize
+  else { return nil }
+
+  return AirDropPlatterPatchPlan(
+    tagChecks: checks,
+    isHostedInJindoOffset: hostedOff,
+    maxWidthOffset: maxWOff
+  )
+}
+
+private func resolveAirDropReadyLayout(
+  _ bodyType: Any.Type, totalSize: Int
+) -> (outerTagOffset: Int, innerHStackTagOffset: Int, edgesOffset: Int, insetsOffset: Int)? {
+  guard String(reflecting: bodyType).hasPrefix("SwiftUI._ConditionalContent<") else { return nil }
+  let branches = genericTypeArguments(bodyType, count: 2)
+  let payloadSize = max(typeLayoutSize(branches[0]), typeLayoutSize(branches[1]))
+  let outerTagOffset = payloadSize
+  guard totalSize == payloadSize + 1, outerTagOffset >= 0, outerTagOffset + 1 <= totalSize else {
+    return nil
+  }
+
+  let trueContent = branches[0]
+  guard String(reflecting: trueContent).hasPrefix("SwiftUI.ModifiedContent<"),
+    let modField = fieldInfo(trueContent, "modifier"),
+    String(reflecting: modField.1) == "SwiftUI._PaddingLayout",
+    let edgesField = fieldInfo(modField.1, "edges"), edgesField.1 == Edge.Set.self,
+    let insetsField = fieldInfo(modField.1, "insets"), insetsField.1 == EdgeInsets?.self
+  else { return nil }
+
+  let edgesOffset = modField.0 + edgesField.0
+  let insetsOffset = modField.0 + insetsField.0
+  guard edgesOffset >= 0, insetsOffset >= 0,
+    edgesOffset % MemoryLayout<Edge.Set>.alignment == 0,
+    insetsOffset % MemoryLayout<EdgeInsets?>.alignment == 0,
+    edgesOffset + MemoryLayout<Edge.Set>.size <= totalSize,
+    insetsOffset + MemoryLayout<EdgeInsets?>.size <= totalSize
+  else { return nil }
+
+  // Locate the inner top-row HStack's _ConditionalContent tag:
+  //   tag == 0: stacked VStack(icon, description) + optional 70x70 preview (safe at 416pt, top=16)
+  //   tag == 1: horizontal HStack(icon, description, preview) (needs top >= notchHeight + 12)
+  guard
+    let innerCond = resolveDynamicPath(
+      trueContent, ["content", "_tree", "content", "content", ".0", "_tree", "content"]),
+    String(reflecting: innerCond.type).hasPrefix("SwiftUI._ConditionalContent<")
+  else { return nil }
+  let innerBranches = genericTypeArguments(innerCond.type, count: 2)
+  let innerCondSize = typeLayoutSize(innerCond.type)
+  let innerPayload = max(typeLayoutSize(innerBranches[0]), typeLayoutSize(innerBranches[1]))
+  let innerTagOffset = innerCond.offset + innerPayload
+  guard innerCondSize == innerPayload + 1,
+    innerTagOffset >= 0, innerTagOffset + 1 <= totalSize
+  else { return nil }
+
+  return (outerTagOffset, innerTagOffset, edgesOffset, insetsOffset)
+}
+
+@discardableResult
+private func applyAirDropPlatterWidthInMemory(
+  _ out: UnsafeMutableRawPointer,
+  plan: AirDropPlatterPatchPlan,
+  targetWidth: CGFloat?
+) -> CGFloat? {
+  for check in plan.tagChecks {
+    guard out.load(fromByteOffset: check.offset, as: UInt8.self) == check.expected else {
+      return nil
+    }
+  }
+  guard out.load(fromByteOffset: plan.isHostedInJindoOffset, as: Bool.self) else { return nil }
+  let widthPtr = out.advanced(by: plan.maxWidthOffset).assumingMemoryBound(to: CGFloat.self)
+  let current = widthPtr.pointee
+  guard let target = targetWidth, current >= 200, current < target else {
+    return current
+  }
+  widthPtr.pointee = target
+  return target
+}
+
+@discardableResult
+func applyAirDropReadyLayoutInMemory(
+  _ out: UnsafeMutableRawPointer,
+  outerTagOffset: Int,
+  innerHStackTagOffset: Int,
+  edgesOffset: Int,
+  insetsOffset: Int,
+  notch: CGSize,
+  platterWidth: CGFloat
+) -> Bool {
+  // Tag 0 selects the macOS liveActivitiesUI VStack branch of AirDropModernReadyForOpenView.
+  guard out.load(fromByteOffset: outerTagOffset, as: UInt8.self) == 0 else { return false }
+  let innerTag = out.load(fromByteOffset: innerHStackTagOffset, as: UInt8.self)
+  let requiredWingWidth = notch.width + airDropCompactWingSpan
+  // Compact Wing-Split (416 x 152pt on 220pt notch): when AirDropPlatter widened the
+  // card to >= notchWidth + 196pt AND the top HStack uses the stacked VStack(icon, desc)
+  // + preview layout (innerTag == 0), the icon sits in the left wing, the 70x70 preview
+  // sits in the right wing, and the title starts at y = 53pt below the 38pt notch.
+  if innerTag == 0 && platterWidth >= requiredWingWidth - 1.0 {
+    return false
+  }
+  // Fallback (horizontal single-row branch or un-widened card on a notched display):
+  // lift top padding below the physical camera notch so text/icon never clip.
+  let edges = out.advanced(by: edgesOffset).assumingMemoryBound(to: Edge.Set.self).pointee
+  guard edges.contains(.top) else { return false }
+  let insetsPtr = out.advanced(by: insetsOffset).assumingMemoryBound(to: EdgeInsets?.self)
+  guard var insets = insetsPtr.pointee else { return false }
+  let targetTop = max(insets.top, notch.height + ProviderConstants.notchClearance)
+  guard targetTop > insets.top else { return false }
+  insets.top = targetTop
+  insetsPtr.pointee = insets
+  return true
+}
+
+private func prepareAirDropHooks<P: View, R: View>(
+  platterType: P.Type, readyType: R.Type
+) -> Int32 {
+  if !airDropInstalledSlots.isEmpty { return 1 }
+  guard
+    let pPlan = resolveAirDropPlatterPlan(
+      P.Body.self, baseOffset: 0, totalSize: MemoryLayout<P.Body>.size, checks: []),
+    let obsSizeEnvOffset = nestedFieldOffset(
+      readyType, ["_jindoObstructionSize"], Environment<CGSize>.self),
+    let hostedInJindoOffset = nestedFieldOffset(readyType, ["isHostedInJindo"], Bool.self),
+    let layout = resolveAirDropReadyLayout(R.Body.self, totalSize: MemoryLayout<R.Body>.size),
+    let req = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "$s7SwiftUI4ViewP4body4BodyQzvgTq")
+  else { return -3 }
+
+  let rPlan = AirDropReadyPatchPlan(
+    obsSizeEnvOffset: obsSizeEnvOffset,
+    hostedInJindoOffset: hostedInJindoOffset,
+    outerTagOffset: layout.outerTagOffset,
+    innerHStackTagOffset: layout.innerHStackTagOffset,
+    edgesOffset: layout.edgesOffset,
+    insetsOffset: layout.insetsOffset
+  )
+
+  let readySlot = witnessTable(readyType) + 6
+  let platterSlot = witnessTable(platterType) + 6
+  guard isWritableRegion(readySlot, bytes: MemoryLayout<UInt>.size),
+    isWritableRegion(platterSlot, bytes: MemoryLayout<UInt>.size)
+  else { return -4 }
+
+  let discriminator = req.load(as: UInt32.self) >> 16
+  let readyReplacement = prepareWitnessBody(8, readySlot, discriminator)
+  let platterReplacement = prepareWitnessBody(9, platterSlot, discriminator)
+  guard readyReplacement != 0, platterReplacement != 0 else { return -5 }
+
+  airDropPlatterPlan = pPlan
+  airDropReadyPlan = rPlan
+  airDropPlatterHandler = { _, out in
+    guard let plan = airDropPlatterPlan else { return }
+    let targetWidth = activeAirDropPlatterNotch().map {
+      compactAirDropTargetWidth(notchWidth: $0.width, centeredDisplayWidth: $0.centeredDisplayWidth)
+    }
+    if let applied = applyAirDropPlatterWidthInMemory(out, plan: plan, targetWidth: targetWidth) {
+      airDropLastPlatterWidth.withLock { $0 = applied }
+    }
+  }
+  airDropReadyHandler = { native, out in
+    guard let plan = airDropReadyPlan else { return }
+    guard native.load(fromByteOffset: plan.hostedInJindoOffset, as: Bool.self) else { return }
+    let obsSize = native.advanced(by: plan.obsSizeEnvOffset)
+      .assumingMemoryBound(to: Environment<CGSize>.self).pointee.wrappedValue
+    guard let notch = airDropCutoutNotch(obsSize) else { return }
+    let platterWidth = airDropLastPlatterWidth.withLock { $0 }
+    applyAirDropReadyLayoutInMemory(
+      out,
+      outerTagOffset: plan.outerTagOffset,
+      innerHStackTagOffset: plan.innerHStackTagOffset,
+      edgesOffset: plan.edgesOffset,
+      insetsOffset: plan.insetsOffset,
+      notch: notch,
+      platterWidth: platterWidth
+    )
+  }
+
+  airDropInstalledSlots = [
+    (readySlot, readySlot.pointee, readyReplacement),
+    (platterSlot, platterSlot.pointee, platterReplacement),
+  ]
+  readySlot.pointee = readyReplacement
+  platterSlot.pointee = platterReplacement
+  return 1
+}
+
+func installAirDropPatches() -> Int32 {
+  guard let platter = _typeByName(airDropPlatterMangle) as? any View.Type,
+    let ready = _typeByName(airDropReadyForOpenMangle) as? any View.Type
+  else { return -2 }
+  func openPlatter<P: View>(_ p: P.Type) -> Int32 {
+    func openReady<R: View>(_ r: R.Type) -> Int32 {
+      prepareAirDropHooks(platterType: p, readyType: r)
+    }
+    return openReady(ready)
+  }
+  return openPlatter(platter)
+}
+
+@_cdecl("mi_airdrop_enable") public func enableAirDrop() -> Int32 {
+  guard rightBuild(),
+    Bundle.main.executablePath
+      == "/System/Library/CoreServices/AirDropUI.app/Contents/MacOS/AirDropUI"
+  else { return -1 }
+  DispatchQueue.main.async {
+    let result = installAirDropPatches()
+    airDropReadiness.withLock { $0 = result }
+  }
+  return 0
+}
+
+@_cdecl("mi_airdrop_status") public func airDropStatus() -> Int32 {
+  airDropReadiness.withLock { $0 }
+}
+
+@_cdecl("mi_airdrop_body_result") public func adjustAirDropBody(
+  _ native: UnsafeRawPointer, _ out: UnsafeMutableRawPointer
+) {
+  airDropReadyHandler?(native, out)
+}
+
+@_cdecl("mi_airdrop_platter_body_result") public func adjustAirDropPlatterBody(
+  _ native: UnsafeRawPointer, _ out: UnsafeMutableRawPointer
+) {
+  airDropPlatterHandler?(native, out)
+}
+
+#if MACISLAND_TESTING
+@_cdecl("mi_airdrop_self_test") public func runAirDropSelfTest() -> Int32 {
+  let first = installAirDropPatches()
+  let second = installAirDropPatches()
+  guard first == 1, second == 1 else { return -1 }
+
+  let macBookNotch = [CGSize(width: 220, height: 38)]
+  guard matchAirDropNotch(obstructionSize: CGSize(width: 222, height: 40), notchSizes: macBookNotch)
+      == CGSize(width: 220, height: 38),
+    matchAirDropNotch(obstructionSize: CGSize(width: 222, height: 56), notchSizes: macBookNotch)
+      == CGSize(width: 220, height: 38),
+    matchAirDropNotch(obstructionSize: CGSize(width: 59, height: 32), notchSizes: macBookNotch) == nil,
+    matchAirDropNotch(obstructionSize: CGSize(width: 126, height: 37), notchSizes: macBookNotch) == nil,
+    matchAirDropNotch(obstructionSize: .zero, notchSizes: macBookNotch) == nil,
+    compactAirDropTargetWidth(notchWidth: 220, centeredDisplayWidth: 1800) == 416
+  else { return -10 }
+
+  // Verify AirDropPlatter width mutation in memory (274 -> 416, 234 -> 416, non-Jindo untouched).
+  guard let pPlan = airDropPlatterPlan else { return -11 }
+  var platterBuf = [UInt8](repeating: 0, count: max(pPlan.maxWidthOffset + 8, 128))
+  for check in pPlan.tagChecks {
+    platterBuf[check.offset] = check.expected
+  }
+  let platterOk = platterBuf.withUnsafeMutableBytes { rawBuf -> Bool in
+    guard let base = rawBuf.baseAddress else { return false }
+    base.storeBytes(of: true, toByteOffset: pPlan.isHostedInJindoOffset, as: Bool.self)
+    base.storeBytes(of: CGFloat(274.0), toByteOffset: pPlan.maxWidthOffset, as: CGFloat.self)
+    let widened = applyAirDropPlatterWidthInMemory(base, plan: pPlan, targetWidth: 416.0)
+    guard widened == 416.0,
+      base.load(fromByteOffset: pPlan.maxWidthOffset, as: CGFloat.self) == 416.0
+    else { return false }
+
+    // External display (targetWidth == nil) keeps stock 274pt.
+    base.storeBytes(of: CGFloat(274.0), toByteOffset: pPlan.maxWidthOffset, as: CGFloat.self)
+    let external = applyAirDropPlatterWidthInMemory(base, plan: pPlan, targetWidth: nil)
+    guard external == 274.0,
+      base.load(fromByteOffset: pPlan.maxWidthOffset, as: CGFloat.self) == 274.0
+    else { return false }
+
+    // Non-Jindo banner leaves width untouched.
+    base.storeBytes(of: false, toByteOffset: pPlan.isHostedInJindoOffset, as: Bool.self)
+    let nonJindo = applyAirDropPlatterWidthInMemory(base, plan: pPlan, targetWidth: 416.0)
+    return nonJindo == nil
+      && base.load(fromByteOffset: pPlan.maxWidthOffset, as: CGFloat.self) == 274.0
+  }
+  guard platterOk else { return -12 }
+
+  // Verify AirDropModernReadyForOpenView inner branch + platter width behavior.
+  @ViewBuilder func sampleReadyView(macLiveActivity: Bool, stacked: Bool) -> some View {
+    if macLiveActivity {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack {
+          if stacked {
+            VStack(alignment: .leading) {
+              Text("Icon")
+              Text("AirDrop")
+            }
+            Text("Preview")
+          } else {
+            Text("Icon")
+            Text("AirDrop")
+            Text("Preview")
+          }
+        }
+        Text("Buttons")
+      }.padding(.all, 16)
+    } else {
+      HStack(spacing: 12) {
+        Text("AirDrop")
+      }.padding(.all, 16)
+    }
+  }
+
+  func verifyReady<V: View>(
+    _ initial: V, platterWidth: CGFloat, expectedLifted: Bool, expectedTop: CGFloat
+  ) -> Bool {
+    guard let layout = resolveAirDropReadyLayout(V.self, totalSize: MemoryLayout<V>.size) else {
+      return false
+    }
+    var box = initial
+    return withUnsafeMutablePointer(to: &box) { ptr -> Bool in
+      let raw = UnsafeMutableRawPointer(ptr)
+      let lifted = applyAirDropReadyLayoutInMemory(
+        raw,
+        outerTagOffset: layout.outerTagOffset,
+        innerHStackTagOffset: layout.innerHStackTagOffset,
+        edgesOffset: layout.edgesOffset,
+        insetsOffset: layout.insetsOffset,
+        notch: CGSize(width: 220, height: 38),
+        platterWidth: platterWidth
+      )
+      guard lifted == expectedLifted else { return false }
+      if expectedLifted || raw.load(fromByteOffset: layout.outerTagOffset, as: UInt8.self) == 0 {
+        let insets = raw.advanced(by: layout.insetsOffset)
+          .assumingMemoryBound(to: EdgeInsets?.self).pointee
+        return insets == EdgeInsets(top: expectedTop, leading: 16, bottom: 16, trailing: 16)
+      }
+      return true
+    }
+  }
+
+  guard
+    // Stacked branch + widened 416pt platter -> Compact Wing-Split keeps top=16pt!
+    verifyReady(sampleReadyView(macLiveActivity: true, stacked: true),
+                platterWidth: 416, expectedLifted: false, expectedTop: 16),
+    // Stacked branch + un-widened 274pt platter -> fallback lifts top=50pt!
+    verifyReady(sampleReadyView(macLiveActivity: true, stacked: true),
+                platterWidth: 274, expectedLifted: true, expectedTop: 50),
+    // Horizontal single-row branch (tag == 1) -> always lifts top=50pt!
+    verifyReady(sampleReadyView(macLiveActivity: true, stacked: false),
+                platterWidth: 416, expectedLifted: true, expectedTop: 50),
+    // Non-macOS branch (outer tag == 1) -> untouched.
+    verifyReady(sampleReadyView(macLiveActivity: false, stacked: true),
+                platterWidth: 416, expectedLifted: false, expectedTop: 16)
+  else { return -13 }
+
+  return 1
+}
+#endif
+MACISLAND_AIRDROP_SWIFT
+
+  cat > "$SCRATCH/facetime.swift" <<'MACISLAND_FACETIME_SWIFT'
+import Darwin
+import Foundation
+import SwiftUI
+import UIKit
+import os
+
+// Mac Catalyst provider layout patch for FaceTime / MacInCallService
+// (`com.apple.InCallService`).
+//
+// In FaceTimeMac.ActivityExpandedView.body, Apple constrains the expanded call card
+// (CallNotificationView, NoticeNotificationView, NoticeView, DialPromptView) to
+// CallNotificationView.Constants.width (285pt):
+//   - Branch 0 (override / compact): ._FlexFrameLayout(maxWidth: 285).fixedSize(horizontal: true, vertical: false)
+//   - Branch 1 (standard expanded):  ._FrameLayout(width: 285)
+//
+// Inside CallNotificationView, CommunicationsUI.AvoidsObstruction shifts only the
+// title/subtitle VStack below the 38pt physical notch, assuming the 44x44pt contact
+// avatar sits in the left wing and trailing controls (info button or incoming-call
+// Decline/Accept buttons) sit in the right wing. Because MenuBarAgent's 384pt platter
+// centers the 285pt card, the avatar and trailing controls collide with the 220pt
+// MacBook camera notch while leaving ~50pt dead black wings on each side.
+//
+// Widening ActivityExpandedView to notchWidth + 216pt (436pt on a 220pt notch ->
+// 108pt per wing) places the avatar cleanly in the left wing, clears both single
+// trailing controls ((i)) and dual incoming-call buttons (Decline + Accept, 100pt)
+// in the right wing, and spreads HUDControlsView's 5 bottom buttons evenly across
+// the platter with zero dead black wings—while preserving Apple's native 285pt width
+// on external non-notched displays.
+
+private let faceTimeExpandedMangle = "11FaceTimeMac20ActivityExpandedViewV"
+private let faceTimeExecutable =
+  "/System/Library/CoreServices/MacInCallService.app/Contents/MacOS/MacInCallService"
+// 2 * (16pt outer padding + 38pt Decline + 8pt gap + 38pt Accept + 8pt notch clearance) = 216pt
+// -> 436pt on a 220pt notch (108pt per wing).
+let faceTimeExpandedWingSpan: CGFloat = 216
+
+private let faceTimeReadiness = OSAllocatedUnfairLock<Int32>(initialState: 0)
+
+@_silgen_name("mi_is_supported_build") private func rightBuild() -> Bool
+@_silgen_name("mi_is_writable_region") private func rawIsWritableRegion(
+  _ address: UnsafeRawPointer, _ bytes: Int
+) -> Bool
+@_silgen_name("mi_type_layout_size") private func typeLayoutSize(_ type: Any.Type) -> Int
+@_silgen_name("mi_prepare_witness_body") private func prepareWitnessBody(
+  _ index: UInt32, _ slot: UnsafeMutablePointer<UInt>, _ discriminator: UInt32
+) -> UInt
+
+@_silgen_name("swift_reflectionMirror_recursiveCount") private func fieldCount(_ type: Any.Type)
+  -> Int
+@_silgen_name("swift_reflectionMirror_recursiveChildMetadata") private func fieldType(
+  _ t: Any.Type, _ i: Int, _ d: UnsafeMutableRawPointer
+) -> Any.Type
+@_silgen_name("swift_reflectionMirror_recursiveChildOffset") private func fieldOffset(
+  _ t: Any.Type, _ i: Int
+) -> Int
+
+private struct ReflectionFieldMetadata {
+  var name: UnsafePointer<CChar>? = nil
+  var freeName: (@convention(c) (UnsafePointer<CChar>?) -> Void)? = nil
+  var isStrong: Bool = false
+  var isVar: Bool = false
+}
+
+private func fieldInfo(_ type: Any.Type, _ name: String) -> (Int, Any.Type)? {
+  for index in 0..<fieldCount(type) {
+    var metadata = ReflectionFieldMetadata()
+    let field = withUnsafeMutablePointer(to: &metadata) { fieldType(type, index, $0) }
+    let matches = metadata.name.map { String(cString: $0) == name } ?? false
+    if let free = metadata.freeName { free(metadata.name) }
+    if matches { return (fieldOffset(type, index), field) }
+  }
+  return nil
+}
+
+private func genericTypeArguments(_ type: Any.Type, count: Int) -> [Any.Type] {
+  let metadata = unsafeBitCast(type, to: UnsafeRawPointer.self)
+  return (0..<count).map { index in
+    let arg = metadata.advanced(by: 16 + index * MemoryLayout<UnsafeRawPointer>.size)
+      .load(as: UnsafeRawPointer.self)
+    return unsafeBitCast(arg, to: Any.Type.self)
+  }
+}
+
+private func witnessTable(_ t: any View.Type) -> UnsafeMutablePointer<UInt> {
+  var t = t
+  return withUnsafeBytes(of: &t) {
+    $0.load(
+      fromByteOffset: MemoryLayout<UnsafeRawPointer>.size, as: UnsafeMutablePointer<UInt>.self)
+  }
+}
+
+private func isWritableRegion(_ p: UnsafeMutablePointer<UInt>, bytes: Int) -> Bool {
+  rawIsWritableRegion(UnsafeRawPointer(p), bytes)
+}
+
+struct FaceTimeNotchMetrics: Equatable {
+  let width: CGFloat
+  let height: CGFloat
+  let centeredDisplayWidth: CGFloat
+}
+
+private struct FaceTimeExpandedPatchPlan {
+  let condTagOffset: Int
+  let flexMinWidthOffset: Int
+  let flexIdealWidthOffset: Int
+  let flexMaxWidthOffset: Int
+  let frameWidthOffset: Int
+}
+
+private nonisolated(unsafe) var faceTimePlan: FaceTimeExpandedPatchPlan?
+private nonisolated(unsafe) var faceTimeInstalledSlots: [(UnsafeMutablePointer<UInt>, UInt, UInt)] =
+  []
+private nonisolated(unsafe) var faceTimeHandler:
+  ((UnsafeRawPointer, UnsafeMutableRawPointer) -> Void)?
+
+private func screenNotchMetrics(_ screen: NSObject) -> FaceTimeNotchMetrics? {
+  let safeSel = NSSelectorFromString("safeAreaInsets")
+  let leftSel = NSSelectorFromString("auxiliaryTopLeftArea")
+  let rightSel = NSSelectorFromString("auxiliaryTopRightArea")
+  let frameSel = NSSelectorFromString("frame")
+  guard screen.responds(to: safeSel),
+    screen.responds(to: leftSel),
+    screen.responds(to: rightSel),
+    screen.responds(to: frameSel)
+  else { return nil }
+
+  typealias InsetsFn = @convention(c) (AnyObject, Selector) -> UIEdgeInsets
+  typealias RectFn = @convention(c) (AnyObject, Selector) -> CGRect
+  let getInsets = unsafeBitCast(screen.method(for: safeSel), to: InsetsFn.self)
+  let getLeft = unsafeBitCast(screen.method(for: leftSel), to: RectFn.self)
+  let getRight = unsafeBitCast(screen.method(for: rightSel), to: RectFn.self)
+  let getFrame = unsafeBitCast(screen.method(for: frameSel), to: RectFn.self)
+
+  let insets = getInsets(screen, safeSel)
+  guard insets.top > 0 else { return nil }
+  let left = getLeft(screen, leftSel)
+  let right = getRight(screen, rightSel)
+  let frame = getFrame(screen, frameSel)
+  guard left.width > 0, right.width > 0 else { return nil }
+  let notchWidth = right.minX - left.maxX
+  guard notchWidth > 0 else { return nil }
+  let mid = (left.maxX + right.minX) * 0.5
+  let centeredWidth = 2 * min(mid - frame.minX, frame.maxX - mid)
+  guard centeredWidth > 0 else { return nil }
+  return FaceTimeNotchMetrics(
+    width: notchWidth, height: insets.top, centeredDisplayWidth: centeredWidth)
+}
+
+private func physicalNotchScreens() -> [FaceTimeNotchMetrics] {
+  guard let cls = NSClassFromString("NSScreen") as? NSObject.Type else { return [] }
+  let screensSel = NSSelectorFromString("screens")
+  guard cls.responds(to: screensSel),
+    let screens = cls.perform(screensSel)?.takeUnretainedValue() as? [NSObject]
+  else { return [] }
+  return screens.compactMap(screenNotchMetrics)
+}
+
+private func mainScreenNotchMetrics() -> FaceTimeNotchMetrics? {
+  guard let cls = NSClassFromString("NSScreen") as? NSObject.Type else { return nil }
+  let mainSel = NSSelectorFromString("mainScreen")
+  if cls.responds(to: mainSel),
+    let main = cls.perform(mainSel)?.takeUnretainedValue() as? NSObject
+  {
+    return screenNotchMetrics(main)
+  }
+  let screensSel = NSSelectorFromString("screens")
+  if cls.responds(to: screensSel),
+    let first = (cls.perform(screensSel)?.takeUnretainedValue() as? [NSObject])?.first
+  {
+    return screenNotchMetrics(first)
+  }
+  return nil
+}
+
+func matchFaceTimeNotch(
+  obstructionSize: CGSize, screens: [FaceTimeNotchMetrics]
+) -> FaceTimeNotchMetrics? {
+  guard obstructionSize.width.isFinite, obstructionSize.height.isFinite,
+    obstructionSize.width > 0, obstructionSize.height > 0
+  else { return nil }
+  for screen in screens {
+    guard screen.width > 0, screen.height > 0 else { continue }
+    if abs(screen.width - obstructionSize.width) <= 4
+      && abs(screen.height - obstructionSize.height) <= 4
+    {
+      return screen
+    }
+  }
+  return nil
+}
+
+func faceTimeTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {
+  min(notchWidth + faceTimeExpandedWingSpan, centeredDisplayWidth)
+}
+
+private enum SceneObstructionState {
+  case obstructed(CGSize)
+  case detached
+  case unknown
+}
+
+private func isDetachedObstructionLocation(_ raw: Any?) -> Bool {
+  guard let raw else { return false }
+  if let data = raw as? Data {
+    if let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) {
+      if let dict = json as? [String: Any] { return dict["noObstruction"] != nil }
+      if let str = json as? String { return str == "noObstruction" }
+    }
+    if let text = String(data: data, encoding: .utf8) {
+      return text.contains("noObstruction")
+    }
+    return false
+  }
+  if let dict = raw as? [String: Any] { return dict["noObstruction"] != nil }
+  if let str = raw as? String { return str == "noObstruction" }
+  return false
+}
+
+private func expandedSceneObstructionState() -> SceneObstructionState {
+  guard Thread.isMainThread else { return .unknown }
+  let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    .filter { $0.session.role.rawValue == "integratedExpanded" }
+  guard !scenes.isEmpty else { return .unknown }
+
+  func priority(_ state: UIScene.ActivationState) -> Int {
+    switch state {
+    case .foregroundActive: return 0
+    case .foregroundInactive: return 1
+    case .background: return 2
+    case .unattached: return 3
+    @unknown default: return 4
+    }
+  }
+
+  let fbsSel = NSSelectorFromString("_FBSScene")
+  let settingsSel = NSSelectorFromString("settings")
+  let rectSel = NSSelectorFromString("integratedObstructionRect")
+  let locSel = NSSelectorFromString("integratedObstructionLocation")
+
+  var sawDetached = false
+  for scene in scenes.sorted(by: { priority($0.activationState) < priority($1.activationState) }) {
+    guard scene.responds(to: fbsSel),
+      let fbs = scene.perform(fbsSel)?.takeUnretainedValue() as? NSObject,
+      fbs.responds(to: settingsSel),
+      let settings = fbs.perform(settingsSel)?.takeUnretainedValue() as? NSObject
+    else { continue }
+
+    if settings.responds(to: locSel),
+      let loc = settings.perform(locSel)?.takeUnretainedValue(),
+      isDetachedObstructionLocation(loc)
+    {
+      sawDetached = true
+      continue
+    }
+
+    if settings.responds(to: rectSel),
+      let rawRect = settings.perform(rectSel)?.takeUnretainedValue() as? NSValue
+    {
+      let rect = rawRect.cgRectValue
+      if rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0 {
+        return .obstructed(rect.size)
+      }
+    }
+  }
+  return sawDetached ? .detached : .unknown
+}
+
+private func activeFaceTimeNotch() -> FaceTimeNotchMetrics? {
+  switch expandedSceneObstructionState() {
+  case .detached:
+    return nil
+  case .obstructed(let obsSize):
+    return matchFaceTimeNotch(obstructionSize: obsSize, screens: physicalNotchScreens())
+  case .unknown:
+    return mainScreenNotchMetrics()
+  }
+}
+
+private func resolveFaceTimeExpandedPlan(
+  _ bodyType: Any.Type, totalSize: Int
+) -> FaceTimeExpandedPatchPlan? {
+  var current = bodyType
+  var baseOffset = 0
+  while String(reflecting: current).hasPrefix("SwiftUI.ModifiedContent<") {
+    guard let contentField = fieldInfo(current, "content") else { return nil }
+    baseOffset += contentField.0
+    current = contentField.1
+  }
+  guard String(reflecting: current).hasPrefix("SwiftUI._ConditionalContent<") else { return nil }
+
+  let branches = genericTypeArguments(current, count: 2)
+  let condSize = typeLayoutSize(current)
+  let payloadSize = max(typeLayoutSize(branches[0]), typeLayoutSize(branches[1]))
+  let condTagOffset = baseOffset + payloadSize
+  guard condSize == payloadSize + 1, condTagOffset >= 0, condTagOffset + 1 <= totalSize else {
+    return nil
+  }
+
+  // Branch 0: ModifiedContent<ModifiedContent<..., SwiftUI._FlexFrameLayout>, SwiftUI._FixedSizeLayout>
+  let b0 = branches[0]
+  guard String(reflecting: b0).hasPrefix("SwiftUI.ModifiedContent<"),
+    let b0FixedMod = fieldInfo(b0, "modifier"),
+    String(reflecting: b0FixedMod.1) == "SwiftUI._FixedSizeLayout",
+    let b0Inner = fieldInfo(b0, "content"),
+    String(reflecting: b0Inner.1).hasPrefix("SwiftUI.ModifiedContent<"),
+    let b0FlexMod = fieldInfo(b0Inner.1, "modifier"),
+    String(reflecting: b0FlexMod.1) == "SwiftUI._FlexFrameLayout",
+    let minW = fieldInfo(b0FlexMod.1, "minWidth"), minW.1 == CGFloat?.self,
+    let idealW = fieldInfo(b0FlexMod.1, "idealWidth"), idealW.1 == CGFloat?.self,
+    let maxW = fieldInfo(b0FlexMod.1, "maxWidth"), maxW.1 == CGFloat?.self
+  else { return nil }
+
+  let flexBase = baseOffset + b0Inner.0 + b0FlexMod.0
+  let flexMinOff = flexBase + minW.0
+  let flexIdealOff = flexBase + idealW.0
+  let flexMaxOff = flexBase + maxW.0
+
+  // Branch 1: ModifiedContent<..., SwiftUI._FrameLayout>
+  let b1 = branches[1]
+  guard String(reflecting: b1).hasPrefix("SwiftUI.ModifiedContent<"),
+    let b1FrameMod = fieldInfo(b1, "modifier"),
+    String(reflecting: b1FrameMod.1) == "SwiftUI._FrameLayout",
+    let widthField = fieldInfo(b1FrameMod.1, "width"), widthField.1 == CGFloat?.self
+  else { return nil }
+
+  let frameWidthOff = baseOffset + b1FrameMod.0 + widthField.0
+
+  let optSize = MemoryLayout<CGFloat?>.size
+  let optAlign = MemoryLayout<CGFloat?>.alignment
+  for off in [flexMinOff, flexIdealOff, flexMaxOff, frameWidthOff] {
+    guard off >= 0, off % optAlign == 0, off + optSize <= totalSize else { return nil }
+  }
+
+  return FaceTimeExpandedPatchPlan(
+    condTagOffset: condTagOffset,
+    flexMinWidthOffset: flexMinOff,
+    flexIdealWidthOffset: flexIdealOff,
+    flexMaxWidthOffset: flexMaxOff,
+    frameWidthOffset: frameWidthOff
+  )
+}
+
+@discardableResult
+private func applyFaceTimeExpandedWidthInMemory(
+  _ out: UnsafeMutableRawPointer,
+  plan: FaceTimeExpandedPatchPlan,
+  targetWidth: CGFloat?
+) -> CGFloat? {
+  guard let target = targetWidth, target.isFinite, target > 0 else { return nil }
+  let tag = out.load(fromByteOffset: plan.condTagOffset, as: UInt8.self)
+  if tag == 0 {
+    let maxPtr = out.advanced(by: plan.flexMaxWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    guard let current = maxPtr.pointee, current.isFinite, current >= 200, current < target else {
+      return nil
+    }
+    let minPtr = out.advanced(by: plan.flexMinWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    let idealPtr = out.advanced(by: plan.flexIdealWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    minPtr.pointee = target
+    idealPtr.pointee = target
+    maxPtr.pointee = target
+    return target
+  }
+  if tag == 1 {
+    let widthPtr = out.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    guard let current = widthPtr.pointee, current.isFinite, current >= 200, current < target else {
+      return nil
+    }
+    widthPtr.pointee = target
+    return target
+  }
+  return nil
+}
+
+private func prepareFaceTimeHooks<V: View>(_ expandedType: V.Type) -> Int32 {
+  if !faceTimeInstalledSlots.isEmpty { return 1 }
+  guard
+    let plan = resolveFaceTimeExpandedPlan(V.Body.self, totalSize: MemoryLayout<V.Body>.size),
+    let req = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "$s7SwiftUI4ViewP4body4BodyQzvgTq")
+  else { return -3 }
+
+  let slot = witnessTable(expandedType) + 6
+  guard isWritableRegion(slot, bytes: MemoryLayout<UInt>.size) else { return -4 }
+
+  let discriminator = req.load(as: UInt32.self) >> 16
+  let replacement = prepareWitnessBody(0, slot, discriminator)
+  guard replacement != 0 else { return -5 }
+
+  faceTimePlan = plan
+  faceTimeHandler = { _, out in
+    guard let plan = faceTimePlan, let notch = activeFaceTimeNotch() else { return }
+    let target = faceTimeTargetWidth(
+      notchWidth: notch.width, centeredDisplayWidth: notch.centeredDisplayWidth)
+    applyFaceTimeExpandedWidthInMemory(out, plan: plan, targetWidth: target)
+  }
+
+  faceTimeInstalledSlots = [(slot, slot.pointee, replacement)]
+  slot.pointee = replacement
+  return 1
+}
+
+func installFaceTimePatches() -> Int32 {
+  guard let expanded = _typeByName(faceTimeExpandedMangle) as? any View.Type else { return -2 }
+  func open<V: View>(_ t: V.Type) -> Int32 { prepareFaceTimeHooks(t) }
+  return open(expanded)
+}
+
+@_cdecl("mi_facetime_enable") public func enableFaceTime() -> Int32 {
+  guard rightBuild(), Bundle.main.executablePath == faceTimeExecutable else { return -1 }
+  DispatchQueue.main.async {
+    let result = installFaceTimePatches()
+    faceTimeReadiness.withLock { $0 = result }
+  }
+  return 0
+}
+
+@_cdecl("mi_facetime_status") public func faceTimeStatus() -> Int32 {
+  faceTimeReadiness.withLock { $0 }
+}
+
+@_cdecl("mi_facetime_body_result") public func adjustFaceTimeBody(
+  _ native: UnsafeRawPointer, _ out: UnsafeMutableRawPointer
+) {
+  faceTimeHandler?(native, out)
+}
+
+#if MACISLAND_TESTING
+@_cdecl("mi_facetime_self_test") public func runFaceTimeSelfTest() -> Int32 {
+  let first = installFaceTimePatches()
+  let second = installFaceTimePatches()
+  guard first == 1, second == 1 else { return -1 }
+
+  let macBook = [FaceTimeNotchMetrics(width: 220, height: 38, centeredDisplayWidth: 1800)]
+  guard
+    matchFaceTimeNotch(obstructionSize: CGSize(width: 222, height: 40), screens: macBook)
+      == macBook[0],
+    matchFaceTimeNotch(obstructionSize: CGSize(width: 59, height: 32), screens: macBook) == nil,
+    matchFaceTimeNotch(obstructionSize: CGSize(width: 126, height: 37), screens: macBook) == nil,
+    matchFaceTimeNotch(obstructionSize: .zero, screens: macBook) == nil,
+    faceTimeTargetWidth(notchWidth: 220, centeredDisplayWidth: 1800) == 436,
+    faceTimeTargetWidth(notchWidth: 220, centeredDisplayWidth: 400) == 400,
+    isDetachedObstructionLocation("{\"noObstruction\":{}}".data(using: .utf8)),
+    !isDetachedObstructionLocation("{\"midXMinY\":{}}".data(using: .utf8))
+  else { return -10 }
+
+  @ViewBuilder func sampleExpandedBranch(compact: Bool, width: CGFloat) -> some View {
+    if compact {
+      Group { Text("Call") }
+        .frame(maxWidth: width)
+        .fixedSize(horizontal: true, vertical: false)
+    } else {
+      Group { Text("Call") }
+        .frame(width: width)
+    }
+  }
+  func sampleExpandedView(compact: Bool, width: CGFloat) -> some View {
+    sampleExpandedBranch(compact: compact, width: width)
+      .preferredColorScheme(.dark)
+  }
+
+  func verifyBranch<V: View>(
+    _ view: V,
+    targetWidth: CGFloat?,
+    expectedApplied: CGFloat?,
+    verify: (UnsafeMutableRawPointer, FaceTimeExpandedPatchPlan) -> Bool
+  ) -> Bool {
+    guard let plan = resolveFaceTimeExpandedPlan(V.self, totalSize: MemoryLayout<V>.size) else {
+      return false
+    }
+    var box = view
+    return withUnsafeMutablePointer(to: &box) { ptr -> Bool in
+      let raw = UnsafeMutableRawPointer(ptr)
+      let applied = applyFaceTimeExpandedWidthInMemory(raw, plan: plan, targetWidth: targetWidth)
+      guard applied == expectedApplied else { return false }
+      return verify(raw, plan)
+    }
+  }
+
+  // Branch 0 (compact): _FlexFrameLayout(maxWidth: 285).fixedSize(horizontal: true, vertical: false)
+  guard
+    verifyBranch(
+      sampleExpandedView(compact: true, width: 285),
+      targetWidth: 436,
+      expectedApplied: 436,
+      verify: { raw, plan in
+        raw.load(fromByteOffset: plan.condTagOffset, as: UInt8.self) == 0
+          && raw.advanced(by: plan.flexMinWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+          && raw.advanced(by: plan.flexIdealWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+          && raw.advanced(by: plan.flexMaxWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+      }
+    ),
+    // Branch 1 (standard expanded): _FrameLayout(width: 285) -> 436
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 285),
+      targetWidth: 436,
+      expectedApplied: 436,
+      verify: { raw, plan in
+        raw.load(fromByteOffset: plan.condTagOffset, as: UInt8.self) == 1
+          && raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+      }
+    ),
+    // External display (targetWidth == nil) keeps stock 285pt on both branches.
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 285),
+      targetWidth: nil,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 285
+      }
+    ),
+    verifyBranch(
+      sampleExpandedView(compact: true, width: 285),
+      targetWidth: nil,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.flexMaxWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 285
+          && raw.advanced(by: plan.flexMinWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == nil
+      }
+    ),
+    // Already wider than target (500pt) -> untouched.
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 500),
+      targetWidth: 436,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 500
+      }
+    ),
+    // Narrow non-card width (< 200pt) -> untouched.
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 120),
+      targetWidth: 436,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 120
+      }
+    )
+  else { return -11 }
+
+  return 1
+}
+#endif
+MACISLAND_FACETIME_SWIFT
+
   cat > "$SCRATCH/spotlight.m" <<'MACISLAND_SPOTLIGHT_M'
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -8847,7 +10118,7 @@ extern bool mi_is_writable_region(const void *address, size_t bytes);
 // inside Siri AI selects Apple's hardware path without changing global
 // MobileGestalt answers or hooking any method.
 //
-// On 26C5035r, 26C5047e, and 26C5056a the cached fast path is:
+// On 26C5035r, 26C5047e, 26C5056a, 26C60, and 26D5036g the cached fast path is:
 //   adrp x8, sOnce@PAGE;  ldr x8, [x8, sOnce@PAGEOFF]; cmn x8, #1; b.ne slow
 //   adrp x8, sSupports@PAGE; ldrb w0, [x8, sSupports@PAGEOFF]; ret
 static atomic_int state;
@@ -8918,13 +10189,29 @@ MACISLAND_SPOTLIGHT_M
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
     "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
-    "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" \
+    "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
     -Xlinker -undefined -Xlinker dynamic_lookup \
     -Xlinker -install_name -Xlinker @rpath/notch-music.dylib \
     -o "$SCRATCH/notch-music.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-music.dylib"
   /usr/bin/codesign --verify --strict "$SCRATCH/notch-music.dylib"
+  CATALYST_TRIPLE="${TARGET_ARCH}-apple-ios27.2-macabi"
+  SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+  /usr/bin/xcrun clang -target "$CATALYST_TRIPLE" -isysroot "$SDK_PATH" -Wall -Wextra -Werror \
+    -DMACISLAND_CATALYST_PROVIDER -I"$SCRATCH" \
+    -c "$SCRATCH/provider-abi.c" -o "$SCRATCH/provider-abi-call.o"
+  /usr/bin/xcrun clang -target "$CATALYST_TRIPLE" -isysroot "$SDK_PATH" \
+    -c "$SCRATCH/call-body.S" -o "$SCRATCH/call-body.o"
+  /usr/bin/xcrun swiftc -target "$CATALYST_TRIPLE" -sdk "$SDK_PATH" \
+    -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
+    -module-name MacIslandCall \
+    -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
+    "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
+    -o "$SCRATCH/notch-call.dylib"
+  /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"
+  /usr/bin/codesign --verify --strict "$SCRATCH/notch-call.dylib"
   if [[ "$MODE" == --check ]]; then
     /usr/bin/python3 "$SCRATCH/loader.py" --doctor
     echo "Loader syntax, native build, and signature checks passed. No installation or preference changes."

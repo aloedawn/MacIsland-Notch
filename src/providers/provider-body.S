@@ -51,3 +51,5 @@ MI_CLOCK_TRAMPOLINE _mi_clock_body_4, 4, 32
 MI_CLOCK_TRAMPOLINE _mi_clock_body_5, 5, 40
 MI_CLOCK_TRAMPOLINE _mi_clock_body_6, 6, 48
 MI_WITNESS_TRAMPOLINE _mi_banner_body, 56, _mi_banner_body_result
+MI_WITNESS_TRAMPOLINE _mi_airdrop_body, 64, _mi_airdrop_body_result
+MI_WITNESS_TRAMPOLINE _mi_airdrop_platter_body, 72, _mi_airdrop_platter_body_result

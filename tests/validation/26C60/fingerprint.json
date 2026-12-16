@@ -1,0 +1,262 @@
+{
+  "AirDropUI": {
+    "frameworks": [
+      "ElementRegistryClient",
+      "ElementRegistryFoundation"
+    ],
+    "hud_fields": [
+      "_expanded",
+      "_integratedObstruction",
+      "_jindoLayoutMargins",
+      "_jindoLayoutMaxWidth",
+      "_jindoLayoutObstructionHeight",
+      "_jindoObstructionSize",
+      "expanded",
+      "isHostedInJindo",
+      "jindoLayoutMaxWidth",
+      "obstruction"
+    ],
+    "present": true
+  },
+  "ClockAngel (Timer/Stopwatch/Alarm)": {
+    "frameworks": [
+      "ActivityUIServices",
+      "ElementRegistryClient",
+      "ElementRegistryFoundation"
+    ],
+    "hud_fields": [
+      "_expandedWidth",
+      "_obstructionRect",
+      "_obstructionSize",
+      "obstructionHeight"
+    ],
+    "present": true
+  },
+  "ControlCenter (9 System Banners + AVModule)": {
+    "frameworks": [
+      "ActivityUIServices",
+      "ChronoUIServices",
+      "MenuBarClient",
+      "WidgetRenderer"
+    ],
+    "hud_fields": [
+      "__expandedEffect",
+      "__expandedEffectID",
+      "_expandedEffectID",
+      "_expandedLiveActivityIdentifier",
+      "_expandedPlayer",
+      "_isExpanded",
+      "_isHearingAidsControlsExpanded",
+      "_isModuleExpanded",
+      "_isSoundListExpanded",
+      "_requestedSystemBanners",
+      "_systemBanner",
+      "_systemBannerController",
+      "_systemBannerWindow",
+      "centerSystemBanners",
+      "cutout",
+      "cutoutBlendMode",
+      "cutoutColor",
+      "expanded",
+      "expandedActivity",
+      "expandedContent",
+      "expandedEffect",
+      "expandedPlayer",
+      "expandedWindow",
+      "isExpanded",
+      "lastExpandedActivity",
+      "systemBannerService",
+      "systemBannerServiceController",
+      "tallExpandedNowPlaying"
+    ],
+    "present": true
+  },
+  "MenuBarAgent": {
+    "frameworks": [
+      "ActivityUIServices",
+      "ChronoUIServices",
+      "ElementRegistry",
+      "ElementRegistryFoundation",
+      "MenuBarClient"
+    ],
+    "hud_fields": [
+      "attachedExpanded",
+      "attachedExpandedAlerted",
+      "attachedExpandedAlertedContentItems",
+      "attachedExpandedContentItems",
+      "collapseExpanded",
+      "compactLeading",
+      "compactLeadingClientSize",
+      "compactLeadingScene",
+      "compactLeadingSize",
+      "compactToExpanded",
+      "compactTrailing",
+      "compactTrailingScene",
+      "compactTrailingSize",
+      "defaultExpandedContentSize",
+      "detachedExpanded",
+      "detachedExpandedAlerted",
+      "detachedExpandedAlertedContentItem",
+      "detachedExpandedContentItem",
+      "dynamicSensorFrame",
+      "expanded",
+      "expandedAccessoryDescriptors",
+      "expandedConcentricPadding",
+      "expandedContentArea",
+      "expandedContentList",
+      "expandedElementID",
+      "expandedItemIDs",
+      "expandedLayoutType",
+      "expandedLayouts",
+      "expandedOverflowGroup",
+      "expandedReplacementResponseScale",
+      "expandedToCompact",
+      "expandedToMinimal",
+      "expandedWindowDisplayItemIDs",
+      "hasSystemBannerHighlight",
+      "inertPill",
+      "integratedAttachedExpanded",
+      "integratedAttachedExpandedAlerted",
+      "integratedAttachedExpandedAlertedSceneCount",
+      "integratedAttachedExpandedSceneCount",
+      "integratedCompactLeading",
+      "integratedCompactTrailing",
+      "integratedDetachedExpanded",
+      "integratedDetachedExpandedAlerted",
+      "integratedDetachedExpandedAlertedSceneCount",
+      "integratedDetachedExpandedSceneCount",
+      "integratedExpanded",
+      "isExpanded",
+      "isUserExpanded",
+      "menuBarSystemBannersComponent",
+      "menuBarSystemBannersPositioningComponent",
+      "minimalToExpanded",
+      "obstruction",
+      "obstructionFrame",
+      "obstructionFrameIncludingPrivacyIndicator",
+      "overflowExpanded",
+      "physicalSensorFrame",
+      "presentedSystemBanners",
+      "supportsExpandedInterface",
+      "systemBanner",
+      "systemBannerAlertsComponent",
+      "systemBannerAssertionID",
+      "systemBannerController",
+      "systemBannerDismissOccurred",
+      "systemBannerEffectiveAlertStates",
+      "systemBannerElement",
+      "systemBannerID",
+      "systemBannerIDsToComponents",
+      "systemBannerPresentationRoles",
+      "systemBannerPresenter",
+      "systemBannerServer",
+      "systemBannerServerAssertion",
+      "systemBannerServiceServer",
+      "systemBannerWindow",
+      "systemBannerWindows",
+      "systemBanners",
+      "systemBannersChanged",
+      "systemBannersPerDestination",
+      "tearDownUnsupportedSystemBanners",
+      "unpositionedSystemBannerWindows",
+      "unsupportedSystemBannerElementIDs",
+      "unsupportedSystemBanners",
+      "userExpanded",
+      "userExpandedLiveActivityID"
+    ],
+    "present": true
+  },
+  "MusicRecognitionMac (Shazam)": {
+    "frameworks": [
+      "ElementRegistryClient",
+      "ElementRegistryFoundation"
+    ],
+    "hud_fields": [
+      "compactLeading",
+      "obstructionMetrics"
+    ],
+    "present": true
+  },
+  "NotificationCenter": {
+    "frameworks": [
+      "ChronoUIServices",
+      "MenuBarClient",
+      "WidgetRenderer"
+    ],
+    "hud_fields": [
+      "_expanded",
+      "expanded",
+      "historyExpanded",
+      "maxExpandedLines"
+    ],
+    "present": true
+  },
+  "NowPlayingUI (Music)": {
+    "frameworks": [
+      "ElementRegistryClient",
+      "ElementRegistryFoundation",
+      "NowPlayingUI"
+    ],
+    "hud_fields": [],
+    "present": true
+  },
+  "PreloginSystemBannerRenderer": {
+    "frameworks": [
+      "MenuBarClient"
+    ],
+    "hud_fields": [],
+    "present": true
+  },
+  "SidecarDisplayAgent": {
+    "frameworks": [],
+    "hud_fields": [],
+    "present": true
+  },
+  "Siri AI (Campo / Spotlight)": {
+    "frameworks": [
+      "CampoUIInternal"
+    ],
+    "hud_fields": [],
+    "present": true
+  },
+  "VoiceMemos": {
+    "frameworks": [
+      "ElementRegistryClient",
+      "ElementRegistryFoundation"
+    ],
+    "hud_fields": [
+      "_expanded",
+      "compactLeading",
+      "compactTrailing",
+      "expanded",
+      "hostViewIsExpanded",
+      "obstructionSize"
+    ],
+    "present": true
+  },
+  "WidgetRenderer_Activities (Live Activities)": {
+    "frameworks": [
+      "ElementRegistryClient",
+      "ElementRegistryFoundation",
+      "WidgetRenderer"
+    ],
+    "hud_fields": [],
+    "present": true
+  },
+  "assessmentagent": {
+    "frameworks": [],
+    "hud_fields": [],
+    "present": true
+  },
+  "screencaptureui (Screen Recording)": {
+    "frameworks": [
+      "ActivityUIServices",
+      "ElementRegistryClient",
+      "ElementRegistryFoundation"
+    ],
+    "hud_fields": [
+      "obstructionHeight"
+    ],
+    "present": true
+  }
+}

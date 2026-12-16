@@ -155,6 +155,27 @@ CGRect MacIslandNativeBodyFrame(MacIslandNativeMaskObserver *observer) {
     return CGRectOffset(frame, observer.nativePosition.x, observer.nativePosition.y);
 }
 
+CGRect MacIslandPresentationBodyFrame(MacIslandNativeMaskObserver *observer) {
+    CALayer *layer = observer.source;
+    if (!layer) return CGRectZero;
+    CGPoint origin, position, anchor;
+    CGSize size;
+    CATransform3D transform;
+    MacIslandPresentationLayerGeometry(layer, &origin, &size, &position, &anchor, &transform);
+    MacIslandPaintExtensions ext = MacIslandObserverPaintExtensions(observer);
+    CGSize nativeSize = CGSizeMake(
+        MAX(0, size.width - 2 * ext.horizontalFlare),
+        MAX(0, size.height - (ext.topExtension + 2 * ext.pixelInset + ext.bottomExtension)));
+    CGPoint nativePos = CGPointMake(
+        position.x - (2 * anchor.x - 1) * ext.horizontalFlare,
+        position.y - ((anchor.y - 1) * ext.topExtension + (2 * anchor.y - 1) * ext.pixelInset +
+                      anchor.y * ext.bottomExtension));
+    CGRect box = CGRectMake(-anchor.x * nativeSize.width, -anchor.y * nativeSize.height,
+                            nativeSize.width, nativeSize.height);
+    CGRect frame = CGRectApplyAffineTransform(box, CATransform3DGetAffineTransform(transform));
+    return CGRectOffset(frame, nativePos.x, nativePos.y);
+}
+
 BOOL MacIslandIsNotchBackground(CALayer *layer, MacIslandNativeMaskObserver *observer) {
     // Include the native rim, shadow, and transparent clipping containers.
     // The latter clip the animated hover highlight: retaining their native

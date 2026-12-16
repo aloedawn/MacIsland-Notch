@@ -27,12 +27,14 @@ ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g")
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
 SPOTLIGHT_EXE = "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI"
 CONTROLCENTER_EXE = "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
+AIRDROP_EXE = "/System/Library/CoreServices/AirDropUI.app/Contents/MacOS/AirDropUI"
+FACETIME_EXE = "/System/Library/CoreServices/MacInCallService.app/Contents/MacOS/MacInCallService"
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_TYPE_X86_64 = 0x01000007
 ARM64E_SUBTYPES = {2: "arm64e", 12: "arm64e.x1"}
@@ -77,6 +79,8 @@ class ProviderSpec:
     launch_on_install: bool = False
     restart_on_stop: bool = False
     stop_notice: Optional[str] = None
+    library_name: str = "notch-music.dylib"
+    container_bundle: Optional[str] = None
 
 
 PROVIDERS = (
@@ -96,6 +100,14 @@ PROVIDERS = (
     ProviderSpec(
         "banner", CONTROLCENTER_EXE, "com.apple.controlcenter", "banner_pid",
     ),
+    ProviderSpec(
+        "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
+    ),
+    ProviderSpec(
+        "facetime", FACETIME_EXE, "com.apple.InCallService", "facetime_pid",
+        library_name="notch-call.dylib",
+        container_bundle="com.apple.InCallService",
+    ),
 )
 MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
 PROVIDER_LOG_TOKENS = (
@@ -104,6 +116,10 @@ PROVIDER_LOG_TOKENS = (
     ("com.apple.campo", "spotlight"),
     ("Siri AI", "spotlight"),
     ("com.apple.controlcenter", "banner"),
+    ("com.apple.sharing.airdropui", "airdrop"),
+    ("AirDropUI", "airdrop"),
+    ("com.apple.InCallService", "facetime"),
+    ("MacInCallService", "facetime"),
 )
 
 
@@ -314,17 +330,22 @@ def installed_library_arches(target_arch=None):
     # type: (Optional[str]) -> Dict[str, Any]
     island_path = Path(LIBRARY)
     provider_path = island_path.with_name("notch-music.dylib")
+    call_path = island_path.with_name("notch-call.dylib")
     island_slices = macho_slices(island_path) if island_path.is_file() else []
     provider_slices = macho_slices(provider_path) if provider_path.is_file() else []
+    call_slices = macho_slices(call_path) if call_path.is_file() else []
     mismatch = False
     if target_arch:
         if island_slices and target_arch not in island_slices:
             mismatch = True
         if provider_slices and target_arch not in provider_slices:
             mismatch = True
+        if call_slices and target_arch not in call_slices:
+            mismatch = True
     return {
         "island": island_slices,
         "provider": provider_slices,
+        "call": call_slices,
         "mismatch": mismatch,
     }
 
@@ -729,8 +750,78 @@ def banner_pid():
     return provider_pid(CONTROLCENTER_EXE)
 
 
+def airdrop_pid():
+    return provider_pid(AIRDROP_EXE)
+
+
+def facetime_pid():
+    return provider_pid(FACETIME_EXE)
+
+
 def provider_pid_getter(spec):
     return globals()[spec.pid_getter_name]
+
+
+def provider_library(base_library, spec):
+    return Path(base_library).with_name(spec.library_name)
+
+
+def provider_container_library(spec):
+    if not spec.container_bundle:
+        return None
+    return (
+        Path.home()
+        / "Library/Containers"
+        / spec.container_bundle
+        / "Data/Library/MacIsland"
+        / spec.library_name
+    )
+
+
+def stage_provider_library(spec, library):
+    """Mirror a trusted provider dylib into a sandboxed app's container if needed."""
+    target = provider_container_library(spec)
+    if target is None:
+        return library
+    container_lib_dir = target.parent.parent
+    info = container_lib_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unexpected sandbox container directory: {container_lib_dir}")
+    target_dir = target.parent
+    if target_dir.exists() or target_dir.is_symlink():
+        dir_info = target_dir.lstat()
+        if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid() or dir_info.st_mode & 0o022:
+            raise RuntimeError(f"Untrusted container library directory: {target_dir}")
+    else:
+        target_dir.mkdir(mode=0o700)
+        target_dir.chmod(0o700)
+    source_bytes = library.read_bytes()
+    needs_write = True
+    if target.exists() and not target.is_symlink():
+        t_info = target.lstat()
+        if (
+            stat.S_ISREG(t_info.st_mode)
+            and t_info.st_uid == os.getuid()
+            and not (t_info.st_mode & 0o022)
+            and t_info.st_size == len(source_bytes)
+            and target.read_bytes() == source_bytes
+        ):
+            needs_write = False
+    if needs_write:
+        staged = target.with_name(target.name + ".next")
+        staged.unlink(missing_ok=True)
+        try:
+            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+            try:
+                os.write(fd, source_bytes)
+            finally:
+                os.close(fd)
+            staged.chmod(0o755)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+    require_trusted_library(target)
+    return target
 
 
 def available_provider_pid(pid, get_pid):
@@ -740,7 +831,7 @@ def available_provider_pid(pid, get_pid):
         raise RuntimeError("The UI provider is already being debugged")
 
 
-def stop_managed_provider(library, get_pid):
+def stop_managed_provider(library, get_pid, extra_libraries=()):
     """Unmap our old provider code before replacing it or restoring a backup."""
     pid = get_pid()
     if pid is None:
@@ -751,7 +842,8 @@ def stop_managed_provider(library, get_pid):
         if get_pid() != pid:
             return False
         raise
-    if not has_library_mapping(mapped, library):
+    candidates = [library, *(lib for lib in extra_libraries if lib is not None)]
+    if not any(has_library_mapping(mapped, candidate) for candidate in candidates):
         return False
     available_provider_pid(pid, get_pid)
     try:
@@ -768,7 +860,9 @@ def stop_managed_provider(library, get_pid):
 def stop_all_providers(library):
     stopped = []
     for spec in PROVIDERS:
-        if stop_managed_provider(library, provider_pid_getter(spec)):
+        container_lib = provider_container_library(spec)
+        extras = (container_lib,) if container_lib is not None else ()
+        if stop_managed_provider(provider_library(library, spec), provider_pid_getter(spec), extra_libraries=extras):
             stopped.append(spec.name)
             if spec.restart_on_stop:
                 subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle],
@@ -799,9 +893,10 @@ def prepare_provider(spec, library, lldb, *, launch):
     if not lldb:
         raise RuntimeError(f"LLDB is required for the native {name} layout")
 
+    load_library = stage_provider_library(spec, library)
     allow_unverified = allow_unverified_build()
     # Encode the filesystem bytes, including spaces and quotes, as a C literal.
-    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(library)) + '"'
+    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(load_library)) + '"'
     # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
     # with explicit LLDB call-result casts avoid compiling @import Darwin against
     # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
@@ -938,15 +1033,15 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
 
     if skip_providers:
         return new_pid
-    provider_lib = library_path.with_name("notch-music.dylib")
     for spec in PROVIDERS:
+        spec_lib = provider_library(library_path, spec)
         get_pid = provider_pid_getter(spec)
         current_id = process_identity(get_pid()) if only_unpatched_providers else None
         if only_unpatched_providers and current_id and current_id == state.get(spec.name):
             state[spec.name] = current_id
         else:
             launch = launch_music if spec.launch_on_install else False
-            patched = prepare_spec_safely(spec, provider_lib, lldb, launch=launch)
+            patched = prepare_spec_safely(spec, spec_lib, lldb, launch=launch)
             state[spec.name] = process_identity(patched)
     return new_pid
 
@@ -1041,10 +1136,12 @@ def ensure_locked(library_path, state):
             except Exception as error:
                 log(f"MenuBarAgent patch failed: {error}", error=True)
         return
-    library = library_path.with_name("notch-music.dylib")
-    if overloaded or not library.is_file():
+    if overloaded:
         return
     for spec in PROVIDERS:
+        spec_lib = provider_library(library_path, spec)
+        if not spec_lib.is_file():
+            continue
         try:
             identity = process_identity(provider_pid_getter(spec)())
         except Exception:
@@ -1054,7 +1151,7 @@ def ensure_locked(library_path, state):
             continue
         log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
         lldb = find_lldb(required=False)
-        pid = prepare_spec_safely(spec, library, lldb, launch=False)
+        pid = prepare_spec_safely(spec, spec_lib, lldb, launch=False)
         state[spec.name] = process_identity(pid)
 
 
@@ -1735,13 +1832,13 @@ def main():
                         if spec.stop_notice and spec.name in stopped:
                             print(spec.stop_notice, flush=True)
             elif args.music_only:
-                provider_lib = library_path.with_name("notch-music.dylib")
                 lldb = find_lldb()
                 for spec in PROVIDERS:
+                    spec_lib = provider_library(library_path, spec)
                     # Music is the primary provider here: report its failure.
                     launch = spec.launch_on_install
-                    pid = (prepare_provider(spec, provider_lib, lldb, launch=launch) if spec.name == "music"
-                           else prepare_spec_safely(spec, provider_lib, lldb, launch=launch))
+                    pid = (prepare_provider(spec, spec_lib, lldb, launch=launch) if spec.name == "music"
+                           else prepare_spec_safely(spec, spec_lib, lldb, launch=launch))
                     state[spec.name] = process_identity(pid)
             else:
                 inject(state, force_debugger=args.debugger)

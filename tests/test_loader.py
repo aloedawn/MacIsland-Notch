@@ -330,7 +330,10 @@ class StrategyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             library = Path(scratch) / "island.dylib"
             library.touch()
-            state = {"music": "77@t", "clock": "88@t", "spotlight": None, "banner": None}
+            state = {
+                "music": "77@t", "clock": "88@t", "spotlight": None,
+                "banner": None, "airdrop": None, "facetime": None,
+            }
             with patch.object(loader, "LIBRARY", str(library)), \
                  patch.object(loader, "require_supported_build"), \
                  patch.object(loader, "amfi_globally_disabled", return_value=False), \
@@ -342,11 +345,13 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value="88"), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
+                 patch.object(loader, "facetime_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
                 loader.inject(state, only_unpatched_providers=True, launch_music=False)
-            self.assertEqual([call.args[0].name for call in prep.call_args_list], ["spotlight", "banner"])
+            self.assertEqual([call.args[0].name for call in prep.call_args_list], ["spotlight", "banner", "airdrop", "facetime"])
             self.assertEqual(state["menubar"], "456@t")
             self.assertEqual(state["music"], "77@t")
             self.assertEqual(state["clock"], "88@t")
@@ -403,6 +408,8 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
+                 patch.object(loader, "facetime_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_provider", side_effect=music) as prepare, \
                  patch.object(loader, "debugger_load", return_value=456) as debugger, \
@@ -442,6 +449,8 @@ class EnsureTests(unittest.TestCase):
                      patch.object(loader, "clock_pid", return_value=None), \
                      patch.object(loader, "spotlight_pid", return_value="3"), \
                      patch.object(loader, "banner_pid", return_value=None), \
+                     patch.object(loader, "airdrop_pid", return_value=None), \
+                     patch.object(loader, "facetime_pid", return_value=None), \
                      patch.object(loader, "process_identity",
                                   side_effect=lambda pid: {1: menubar, "2": music, "3": spotlight}.get(pid)), \
                      patch.object(loader, "find_lldb", return_value="/test/lldb"), \
@@ -544,6 +553,8 @@ class EnsureTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
+                 patch.object(loader, "facetime_pid", return_value=None), \
                  patch("sys.stdout", new=io.StringIO()) as out:
                 loader.print_status(False)
             self.assertIn(f"OS build: {build} (supported)", out.getvalue())
@@ -557,6 +568,8 @@ class EnsureTests(unittest.TestCase):
              patch.object(loader, "clock_pid", return_value=None), \
              patch.object(loader, "spotlight_pid", return_value=None), \
              patch.object(loader, "banner_pid", return_value=None), \
+             patch.object(loader, "airdrop_pid", return_value=None), \
+             patch.object(loader, "facetime_pid", return_value=None), \
              patch("sys.stdout", new=io.StringIO()) as out:
             loader.print_status(False)
         self.assertIn("OS build: 99A999 (unverified; allowed by MACISLAND_ALLOW_UNVERIFIED_BUILD)", out.getvalue())
@@ -601,7 +614,7 @@ class ManagerTests(unittest.TestCase):
         self.home = Path(self.tmp.name) / "home"
         self.source = Path(self.tmp.name) / "source"
         self.source.mkdir()
-        for name in ("island.dylib", "loader.py", "notch-music.dylib"):
+        for name in ("island.dylib", "loader.py", "notch-music.dylib", "notch-call.dylib"):
             (self.source / name).write_text("new", encoding="utf-8")
         with patch.dict(os.environ, {"HOME": str(self.home)}), \
              patch("sys.argv", ["manager", "install", str(self.source)]):
@@ -982,6 +995,8 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
              patch.object(loader, "clock_pid", return_value=None), \
              patch.object(loader, "spotlight_pid", return_value=None), \
              patch.object(loader, "banner_pid", return_value=None), \
+             patch.object(loader, "airdrop_pid", return_value=None), \
+             patch.object(loader, "facetime_pid", return_value=None), \
              patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
              patch("sys.stdout", new=io.StringIO()) as out:
             loader.main()
@@ -990,6 +1005,8 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
         self.assertEqual(payload["displays"], fake_displays)
         self.assertEqual(payload["lldb_probe"], {"ok": True, "detail": "ok"})
         self.assertIn("banner", payload["providers"])
+        self.assertIn("airdrop", payload["providers"])
+        self.assertIn("facetime", payload["providers"])
         self.assertIn("architecture", payload)
         self.assertIn("scene_audit", payload)
 
@@ -1043,12 +1060,20 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
+                 patch.object(loader, "facetime_pid", return_value=None), \
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
                 loader.inject({}, launch_music=True)
             launches = {c.args[0].name: c.kwargs.get("launch") for c in prep.call_args_list}
-            self.assertEqual(launches, {"music": True, "clock": True, "spotlight": False, "banner": False})
+            self.assertEqual(
+                launches,
+                {"music": True, "clock": True, "spotlight": False, "banner": False, "airdrop": False, "facetime": False},
+            )
+            libs = {c.args[0].name: c.args[1].name for c in prep.call_args_list}
+            self.assertEqual(libs["facetime"], "notch-call.dylib")
+            self.assertEqual(libs["airdrop"], "notch-music.dylib")
 
     def test_scene_audit_summary_and_doctor_report_flagged_clients(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1096,6 +1121,8 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                  patch.object(loader, "clock_pid", return_value=None), \
                  patch.object(loader, "spotlight_pid", return_value=None), \
                  patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value=None), \
+                 patch.object(loader, "facetime_pid", return_value=None), \
                  patch("sys.stdout", new=io.StringIO()) as out:
                 loader.print_doctor()
             text = out.getvalue()
@@ -1138,6 +1165,14 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
             loader.parse_connected_provider("Client process connected: [osservice<com.apple.controlcenter(502)>:1298]"),
             "banner",
         )
+        self.assertEqual(
+            loader.parse_connected_provider("Client process connected: [osservice<com.apple.sharing.airdropui(502)>:57480]"),
+            "airdrop",
+        )
+        self.assertEqual(
+            loader.parse_connected_provider("Client process connected: [app<application.com.apple.InCallService.1(502)>:64277]"),
+            "facetime",
+        )
         self.assertIsNone(
             loader.parse_connected_provider("Client process connected: [app<application.com.example.App(502)>:55]")
         )
@@ -1169,6 +1204,30 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
         # Startup ensure(wait=True) + single debounced ensure() for both lines
         self.assertEqual(ensure_mock.call_count, 2)
         self.assertTrue(fake_stream.terminated)
+
+    def test_stage_provider_library_mirrors_into_sandbox_container_safely(self):
+        facetime_spec = next(spec for spec in loader.PROVIDERS if spec.name == "facetime")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            container_lib = fake_home / "Library/Containers/com.apple.InCallService/Data/Library"
+            container_lib.mkdir(parents=True)
+            src_dir = fake_home / "Library/MacIsland"
+            src_dir.mkdir(parents=True)
+            src = src_dir / "notch-call.dylib"
+            src.write_bytes(b"mach-o-v1")
+            src.chmod(0o755)
+            with patch.object(loader.Path, "home", return_value=fake_home):
+                staged = loader.stage_provider_library(facetime_spec, src)
+                self.assertEqual(staged, container_lib / "MacIsland/notch-call.dylib")
+                self.assertEqual(staged.read_bytes(), b"mach-o-v1")
+                # Updating the source bytes refreshes the staged copy atomically.
+                src.write_bytes(b"mach-o-v2")
+                staged2 = loader.stage_provider_library(facetime_spec, src)
+                self.assertEqual(staged2, staged)
+                self.assertEqual(staged2.read_bytes(), b"mach-o-v2")
+                # Non-sandboxed providers return their original path unchanged.
+                music_spec = next(spec for spec in loader.PROVIDERS if spec.name == "music")
+                self.assertEqual(loader.stage_provider_library(music_spec, src), src)
 
 
 if __name__ == "__main__":

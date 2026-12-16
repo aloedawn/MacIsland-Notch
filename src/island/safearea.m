@@ -434,7 +434,64 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
                          [after[@"trailing"] doubleValue] - [before[@"trailing"] doubleValue];
         CGFloat extraY = [after[@"top"] doubleValue] - [before[@"top"] doubleValue];
         NSSize minimum = native.minimum.sizeValue, maximum = native.maximum.sizeValue;
-        if (policy.extendsBelow && family == 0 && activitySummary.present) {
+        if (policy.extendsBelow && family == 0 && airDropScene) {
+            // AirDropUI's ObstructionClearingWidthLayout sizes vertical incoming share
+            // and failure cards to 274pt (224pt content + 25pt horizontal margins), so
+            // forcing the generic 384pt wing-activity floor leaves 55pt of empty black
+            // platter per side. Keep a snug 274pt floor (with >=27pt shoulders outside
+            // the notch) while preserving the 569pt ceiling for horizontal progress views.
+            // Evaluate before generic activitySummary.present because AirDropUI's
+            // AirDropActivityAttributes Live Activity scenes carry ActivityMetricsRequest.
+            CGFloat width = MAX(MacIslandAirDropCardWidth,
+                                policy.notchWidth + MacIslandAirDropShoulderSpan);
+            CGFloat floor = MAX(minimum.width + extraX, MIN(width, policy.centeredDisplayWidth));
+            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
+            if (activitySummary.present) {
+                ceiling = MIN(MAX(ceiling, activitySummary.patchedExpandedMaxW), policy.centeredDisplayWidth);
+            }
+            minimum.width = floor;
+            if (isfinite(maximum.width)) {
+                maximum.width = MAX(maximum.width + extraX, MAX(minimum.width, ceiling));
+            }
+            CGFloat minExpandedH = rect.size.height + MacIslandAirDropObstructionClearance + 8.0;
+            if (activitySummary.present) {
+                minExpandedH = MAX(minExpandedH, activitySummary.patchedExpandedMinH);
+            }
+            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
+            if (isfinite(maximum.height)) {
+                CGFloat maxExpandedH = activitySummary.present
+                    ? MAX(minimum.height, activitySummary.patchedExpandedMaxH)
+                    : minimum.height;
+                maximum.height = MAX(maximum.height, maxExpandedH);
+            }
+        } else if (policy.extendsBelow && family == 0 && screenRecordingScene) {
+            // screencaptureui frames IntegratedContentView from minimumSize directly
+            // (max(min.width, 260) x max(min.height, 60)) and sizes its StopButton as a
+            // square expandedHeight() x expandedHeight(). Reserve 100pt per wing beside
+            // the notch and keep native expanded height (no extraY) so controls fit cleanly.
+            // Evaluate before generic activitySummary.present for Live Activity scenes.
+            CGFloat width = policy.notchWidth + MacIslandScreenRecordingWingSpan;
+            CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
+            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
+            if (activitySummary.present) {
+                ceiling = MIN(MAX(ceiling, activitySummary.patchedExpandedMaxW), policy.centeredDisplayWidth);
+            }
+            minimum.width = floor;
+            if (isfinite(maximum.width)) {
+                maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
+            }
+            CGFloat minExpandedH = rect.size.height + 8.0;
+            if (activitySummary.present) {
+                minExpandedH = MAX(minExpandedH, activitySummary.patchedExpandedMinH);
+            }
+            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
+            if (isfinite(maximum.height)) {
+                CGFloat maxExpandedH = activitySummary.present
+                    ? MAX(minimum.height, activitySummary.patchedExpandedMaxH)
+                    : minimum.height;
+                maximum.height = MAX(maximum.height, maxExpandedH);
+            }
+        } else if (policy.extendsBelow && family == 0 && activitySummary.present) {
             // ActivityKit / WidgetRenderer_Activities scenes render Jindo wings from
             // y=0 around SystemApertureMetricsRequest.obstructionSize rather than
             // below elementViewLayoutMargins.top. Match the rewritten Jindo width
@@ -452,42 +509,6 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
             minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
             if (isfinite(maximum.height)) {
                 maximum.height = MAX(maximum.height, MAX(minimum.height, activitySummary.patchedExpandedMaxH));
-            }
-        } else if (policy.extendsBelow && family == 0 && airDropScene) {
-            // AirDropUI's ObstructionClearingWidthLayout sizes vertical incoming share
-            // and failure cards to 274pt (224pt content + 25pt horizontal margins), so
-            // forcing the generic 384pt wing-activity floor leaves 55pt of empty black
-            // platter per side. Keep a snug 274pt floor (with >=27pt shoulders outside
-            // the notch) while preserving the 569pt ceiling for horizontal progress views.
-            CGFloat width = MAX(MacIslandAirDropCardWidth,
-                                policy.notchWidth + MacIslandAirDropShoulderSpan);
-            CGFloat floor = MAX(minimum.width + extraX, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width + extraX, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = rect.size.height + MacIslandAirDropObstructionClearance + 8.0;
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                maximum.height = MAX(maximum.height, minimum.height);
-            }
-        } else if (policy.extendsBelow && family == 0 && screenRecordingScene) {
-            // screencaptureui frames IntegratedContentView from minimumSize directly
-            // (max(min.width, 260) x max(min.height, 60)) and sizes its StopButton as a
-            // square expandedHeight() x expandedHeight(). Reserve 100pt per wing beside
-            // the notch and keep native expanded height (no extraY) so controls fit cleanly.
-            CGFloat width = policy.notchWidth + MacIslandScreenRecordingWingSpan;
-            CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = rect.size.height + 8.0;
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                maximum.height = MAX(maximum.height, minimum.height);
             }
         } else {
             minimum.width += extraX;

@@ -119,6 +119,7 @@ __attribute__((visibility("hidden"))) BOOL MacIslandIsOpaqueBlack(CGColorRef col
 __attribute__((visibility("hidden"))) void MacIslandUpdateScreenGeometry(void);
 __attribute__((visibility("hidden"))) NSDictionary *MacIslandScreenLayoutForLayer(CALayer *layer);
 __attribute__((visibility("hidden"))) CGRect MacIslandNativeBodyFrame(MacIslandNativeMaskObserver *observer);
+__attribute__((visibility("hidden"))) CGRect MacIslandPresentationBodyFrame(MacIslandNativeMaskObserver *observer);
 __attribute__((visibility("hidden"))) BOOL MacIslandIsNotchBackground(CALayer *layer, MacIslandNativeMaskObserver *observer);
 __attribute__((visibility("hidden"))) CGFloat MacIslandNativeSceneEdgeCompensation(CALayer *layer);
 __attribute__((visibility("hidden"))) NSArray<CALayer *> *MacIslandCopyLayerSublayers(CALayer *layer);
