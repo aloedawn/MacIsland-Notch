@@ -157,6 +157,16 @@ void mi_store_optional_tag(void *enum_addr, unsigned which_case, const void *wra
 }
 #endif
 
+#ifdef MACISLAND_CATALYST_PROVIDER
+extern void mi_facetime_body(void);
+
+static void (*const mi_witness_entries[1])(void) = {
+    mi_facetime_body,
+};
+
+__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[1];
+#define MI_WITNESS_ENTRY_COUNT 1u
+#else
 extern void mi_surface_body(void);
 extern void mi_clock_body_1(void);
 extern void mi_clock_body_2(void);
@@ -182,9 +192,11 @@ static void (*const mi_witness_entries[10])(void) = {
 };
 
 __attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[10];
+#define MI_WITNESS_ENTRY_COUNT 10u
+#endif
 
 uintptr_t mi_prepare_witness_body(uint32_t index, uintptr_t *slot, uint32_t discriminator) {
-    if (index >= 10) return 0;
+    if (index >= MI_WITNESS_ENTRY_COUNT) return 0;
     void (*entry)(void) = mi_witness_entries[index];
 #if __has_feature(ptrauth_calls)
     uintptr_t context = ptrauth_blend_discriminator(slot, discriminator);

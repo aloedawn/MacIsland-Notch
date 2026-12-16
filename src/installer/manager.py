@@ -27,7 +27,13 @@ PREFERENCES = [
 ]
 FILES = {'island.dylib': ROOT / 'island.dylib', 'loader.py': ROOT / 'loader.py', 'agent.plist': AGENT}
 MUSIC = ROOT / 'notch-music.dylib'
+CALL = ROOT / 'notch-call.dylib'
+CALL_CONTAINER_COPY = (
+    Path.home() / 'Library/Containers/com.apple.InCallService/Data/Library/MacIsland/notch-call.dylib'
+)
 FILES[MUSIC.name] = MUSIC
+FILES[CALL.name] = CALL
+PROVIDER_LIBS = (MUSIC, CALL)
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
                                       'loader-state.json', 'loader-state.json.next',
                                       ALLOW_UNVERIFIED_FILE.name)]
@@ -123,17 +129,22 @@ def replace_file(source, destination, mode):
 def save_original():
     if STATE.is_file():
         state = plistlib.loads(STATE.read_bytes())
-        if MUSIC.name not in state['files']:
-            if path_entry_exists(MUSIC):
-                raise RuntimeError(f'Unmanaged music library exists: {MUSIC}')
-            state['files'][MUSIC.name] = {'existed': False, 'mode': 0o755}
+        changed = False
+        for extra in PROVIDER_LIBS:
+            if extra.name not in state['files']:
+                if path_entry_exists(extra):
+                    raise RuntimeError(f'Unmanaged provider library exists: {extra}')
+                state['files'][extra.name] = {'existed': False, 'mode': 0o755}
+                changed = True
+        if changed:
             temporary = BACKUP / 'state.next'
             temporary.write_bytes(plistlib.dumps(state))
             temporary.chmod(0o600)
             temporary.replace(STATE)
         return state
-    if path_entry_exists(MUSIC):
-        raise RuntimeError(f'Unmanaged music library exists: {MUSIC}')
+    for extra in PROVIDER_LIBS:
+        if path_entry_exists(extra):
+            raise RuntimeError(f'Unmanaged provider library exists: {extra}')
     if BACKUP.exists():
         raise RuntimeError(f'Incomplete backup exists: {BACKUP}; refusing to overwrite it')
     state = {'version': 1, 'files': {}, 'preferences': [],
@@ -168,9 +179,9 @@ def preferred_loader_script():
 
 
 def _stop_installed_providers(*, required=True, check_state=None):
-    if check_state is not None and MUSIC.name not in check_state['files']:
+    if check_state is not None and not any(lib.name in check_state['files'] for lib in PROVIDER_LIBS):
         return False
-    if not MUSIC.is_file():
+    if not any(lib.is_file() for lib in PROVIDER_LIBS):
         return False
     script = preferred_loader_script()
     if not script.is_file():
@@ -224,6 +235,12 @@ def restore_original(state, stopped_spotlight=False):
         # States written by earlier versions do not list newer auxiliary files.
         if not state['auxiliary_existed'].get(path.name, False):
             path.unlink(missing_ok=True)
+    if CALL_CONTAINER_COPY.is_file() or CALL_CONTAINER_COPY.is_symlink():
+        CALL_CONTAINER_COPY.unlink(missing_ok=True)
+        try:
+            CALL_CONTAINER_COPY.parent.rmdir()
+        except OSError:
+            pass
 
 
 def sync_allow_unverified_file(enabled=None):
@@ -333,6 +350,7 @@ def install():
         replace_file(SOURCE / 'island.dylib', ROOT / 'island.dylib', 0o755)
         replace_file(SOURCE / 'loader.py', ROOT / 'loader.py', 0o644)
         replace_file(SOURCE / MUSIC.name, MUSIC, 0o755)
+        replace_file(SOURCE / CALL.name, CALL, 0o755)
         sync_allow_unverified_file()
         for domain, key, value in active_preferences():
             write_preference(domain, key, {'present': True, 'value': value})

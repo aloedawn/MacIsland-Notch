@@ -164,13 +164,14 @@ ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g")
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
 SPOTLIGHT_EXE = "/System/Applications/Siri AI.app/Contents/MacOS/Siri AI"
 CONTROLCENTER_EXE = "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter"
 AIRDROP_EXE = "/System/Library/CoreServices/AirDropUI.app/Contents/MacOS/AirDropUI"
+FACETIME_EXE = "/System/Library/CoreServices/MacInCallService.app/Contents/MacOS/MacInCallService"
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_TYPE_X86_64 = 0x01000007
 ARM64E_SUBTYPES = {2: "arm64e", 12: "arm64e.x1"}
@@ -205,6 +206,8 @@ class ProviderSpec:
     launch_on_install: bool = False
     restart_on_stop: bool = False
     stop_notice: Optional[str] = None
+    library_name: str = "notch-music.dylib"
+    container_bundle: Optional[str] = None
 
 
 PROVIDERS = (
@@ -227,6 +230,11 @@ PROVIDERS = (
     ProviderSpec(
         "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
     ),
+    ProviderSpec(
+        "facetime", FACETIME_EXE, "com.apple.InCallService", "facetime_pid",
+        library_name="notch-call.dylib",
+        container_bundle="com.apple.InCallService",
+    ),
 )
 MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
 PROVIDER_LOG_TOKENS = (
@@ -237,6 +245,8 @@ PROVIDER_LOG_TOKENS = (
     ("com.apple.controlcenter", "banner"),
     ("com.apple.sharing.airdropui", "airdrop"),
     ("AirDropUI", "airdrop"),
+    ("com.apple.InCallService", "facetime"),
+    ("MacInCallService", "facetime"),
 )
 
 
@@ -432,17 +442,22 @@ def installed_library_arches(target_arch=None):
     # type: (Optional[str]) -> Dict[str, Any]
     island_path = Path(LIBRARY)
     provider_path = island_path.with_name("notch-music.dylib")
+    call_path = island_path.with_name("notch-call.dylib")
     island_slices = macho_slices(island_path) if island_path.is_file() else []
     provider_slices = macho_slices(provider_path) if provider_path.is_file() else []
+    call_slices = macho_slices(call_path) if call_path.is_file() else []
     mismatch = False
     if target_arch:
         if island_slices and target_arch not in island_slices:
             mismatch = True
         if provider_slices and target_arch not in provider_slices:
             mismatch = True
+        if call_slices and target_arch not in call_slices:
+            mismatch = True
     return {
         "island": island_slices,
         "provider": provider_slices,
+        "call": call_slices,
         "mismatch": mismatch,
     }
 
@@ -851,8 +866,74 @@ def airdrop_pid():
     return provider_pid(AIRDROP_EXE)
 
 
+def facetime_pid():
+    return provider_pid(FACETIME_EXE)
+
+
 def provider_pid_getter(spec):
     return globals()[spec.pid_getter_name]
+
+
+def provider_library(base_library, spec):
+    return Path(base_library).with_name(spec.library_name)
+
+
+def provider_container_library(spec):
+    if not spec.container_bundle:
+        return None
+    return (
+        Path.home()
+        / "Library/Containers"
+        / spec.container_bundle
+        / "Data/Library/MacIsland"
+        / spec.library_name
+    )
+
+
+def stage_provider_library(spec, library):
+    """Mirror a trusted provider dylib into a sandboxed app's container if needed."""
+    target = provider_container_library(spec)
+    if target is None:
+        return library
+    container_lib_dir = target.parent.parent
+    info = container_lib_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unexpected sandbox container directory: {container_lib_dir}")
+    target_dir = target.parent
+    if target_dir.exists() or target_dir.is_symlink():
+        dir_info = target_dir.lstat()
+        if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid() or dir_info.st_mode & 0o022:
+            raise RuntimeError(f"Untrusted container library directory: {target_dir}")
+    else:
+        target_dir.mkdir(mode=0o700)
+        target_dir.chmod(0o700)
+    source_bytes = library.read_bytes()
+    needs_write = True
+    if target.exists() and not target.is_symlink():
+        t_info = target.lstat()
+        if (
+            stat.S_ISREG(t_info.st_mode)
+            and t_info.st_uid == os.getuid()
+            and not (t_info.st_mode & 0o022)
+            and t_info.st_size == len(source_bytes)
+            and target.read_bytes() == source_bytes
+        ):
+            needs_write = False
+    if needs_write:
+        staged = target.with_name(target.name + ".next")
+        staged.unlink(missing_ok=True)
+        try:
+            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+            try:
+                os.write(fd, source_bytes)
+            finally:
+                os.close(fd)
+            staged.chmod(0o755)
+            staged.replace(target)
+        finally:
+            staged.unlink(missing_ok=True)
+    require_trusted_library(target)
+    return target
 
 
 def available_provider_pid(pid, get_pid):
@@ -862,7 +943,7 @@ def available_provider_pid(pid, get_pid):
         raise RuntimeError("The UI provider is already being debugged")
 
 
-def stop_managed_provider(library, get_pid):
+def stop_managed_provider(library, get_pid, extra_libraries=()):
     """Unmap our old provider code before replacing it or restoring a backup."""
     pid = get_pid()
     if pid is None:
@@ -873,7 +954,8 @@ def stop_managed_provider(library, get_pid):
         if get_pid() != pid:
             return False
         raise
-    if not has_library_mapping(mapped, library):
+    candidates = [library, *(lib for lib in extra_libraries if lib is not None)]
+    if not any(has_library_mapping(mapped, candidate) for candidate in candidates):
         return False
     available_provider_pid(pid, get_pid)
     try:
@@ -890,7 +972,9 @@ def stop_managed_provider(library, get_pid):
 def stop_all_providers(library):
     stopped = []
     for spec in PROVIDERS:
-        if stop_managed_provider(library, provider_pid_getter(spec)):
+        container_lib = provider_container_library(spec)
+        extras = (container_lib,) if container_lib is not None else ()
+        if stop_managed_provider(provider_library(library, spec), provider_pid_getter(spec), extra_libraries=extras):
             stopped.append(spec.name)
             if spec.restart_on_stop:
                 subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle],
@@ -921,9 +1005,10 @@ def prepare_provider(spec, library, lldb, *, launch):
     if not lldb:
         raise RuntimeError(f"LLDB is required for the native {name} layout")
 
+    load_library = stage_provider_library(spec, library)
     allow_unverified = allow_unverified_build()
     # Encode the filesystem bytes, including spaces and quotes, as a C literal.
-    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(library)) + '"'
+    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(load_library)) + '"'
     # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
     # with explicit LLDB call-result casts avoid compiling @import Darwin against
     # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
@@ -1021,15 +1106,15 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
         new_pid = debugger_load(SERVICE, library_path.resolve(), lldb)
     state["menubar"] = process_identity(new_pid)
 
-    provider_lib = library_path.with_name("notch-music.dylib")
     for spec in PROVIDERS:
+        spec_lib = provider_library(library_path, spec)
         get_pid = provider_pid_getter(spec)
         current_id = process_identity(get_pid()) if only_unpatched_providers else None
         if only_unpatched_providers and current_id and current_id == state.get(spec.name):
             state[spec.name] = current_id
         else:
             launch = launch_music if spec.launch_on_install else False
-            patched = prepare_spec_safely(spec, provider_lib, lldb, launch=launch)
+            patched = prepare_spec_safely(spec, spec_lib, lldb, launch=launch)
             state[spec.name] = process_identity(patched)
     return new_pid
 
@@ -1111,10 +1196,10 @@ def ensure_locked(library_path, state):
             except Exception as error:
                 log(f"MenuBarAgent patch failed: {error}", error=True)
         return
-    library = library_path.with_name("notch-music.dylib")
-    if not library.is_file():
-        return
     for spec in PROVIDERS:
+        spec_lib = provider_library(library_path, spec)
+        if not spec_lib.is_file():
+            continue
         try:
             identity = process_identity(provider_pid_getter(spec)())
         except Exception:
@@ -1124,7 +1209,7 @@ def ensure_locked(library_path, state):
             continue
         log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
         lldb = find_lldb(required=False)
-        pid = prepare_spec_safely(spec, library, lldb, launch=False)
+        pid = prepare_spec_safely(spec, spec_lib, lldb, launch=False)
         state[spec.name] = process_identity(pid)
 
 
@@ -1805,13 +1890,13 @@ def main():
                         if spec.stop_notice and spec.name in stopped:
                             print(spec.stop_notice, flush=True)
             elif args.music_only:
-                provider_lib = library_path.with_name("notch-music.dylib")
                 lldb = find_lldb()
                 for spec in PROVIDERS:
+                    spec_lib = provider_library(library_path, spec)
                     # Music is the primary provider here: report its failure.
                     launch = spec.launch_on_install
-                    pid = (prepare_provider(spec, provider_lib, lldb, launch=launch) if spec.name == "music"
-                           else prepare_spec_safely(spec, provider_lib, lldb, launch=launch))
+                    pid = (prepare_provider(spec, spec_lib, lldb, launch=launch) if spec.name == "music"
+                           else prepare_spec_safely(spec, spec_lib, lldb, launch=launch))
                     state[spec.name] = process_identity(pid)
             else:
                 inject(state, force_debugger=args.debugger)
@@ -1856,7 +1941,13 @@ PREFERENCES = [
 ]
 FILES = {'island.dylib': ROOT / 'island.dylib', 'loader.py': ROOT / 'loader.py', 'agent.plist': AGENT}
 MUSIC = ROOT / 'notch-music.dylib'
+CALL = ROOT / 'notch-call.dylib'
+CALL_CONTAINER_COPY = (
+    Path.home() / 'Library/Containers/com.apple.InCallService/Data/Library/MacIsland/notch-call.dylib'
+)
 FILES[MUSIC.name] = MUSIC
+FILES[CALL.name] = CALL
+PROVIDER_LIBS = (MUSIC, CALL)
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
                                       'loader-state.json', 'loader-state.json.next',
                                       ALLOW_UNVERIFIED_FILE.name)]
@@ -1952,17 +2043,22 @@ def replace_file(source, destination, mode):
 def save_original():
     if STATE.is_file():
         state = plistlib.loads(STATE.read_bytes())
-        if MUSIC.name not in state['files']:
-            if path_entry_exists(MUSIC):
-                raise RuntimeError(f'Unmanaged music library exists: {MUSIC}')
-            state['files'][MUSIC.name] = {'existed': False, 'mode': 0o755}
+        changed = False
+        for extra in PROVIDER_LIBS:
+            if extra.name not in state['files']:
+                if path_entry_exists(extra):
+                    raise RuntimeError(f'Unmanaged provider library exists: {extra}')
+                state['files'][extra.name] = {'existed': False, 'mode': 0o755}
+                changed = True
+        if changed:
             temporary = BACKUP / 'state.next'
             temporary.write_bytes(plistlib.dumps(state))
             temporary.chmod(0o600)
             temporary.replace(STATE)
         return state
-    if path_entry_exists(MUSIC):
-        raise RuntimeError(f'Unmanaged music library exists: {MUSIC}')
+    for extra in PROVIDER_LIBS:
+        if path_entry_exists(extra):
+            raise RuntimeError(f'Unmanaged provider library exists: {extra}')
     if BACKUP.exists():
         raise RuntimeError(f'Incomplete backup exists: {BACKUP}; refusing to overwrite it')
     state = {'version': 1, 'files': {}, 'preferences': [],
@@ -1997,9 +2093,9 @@ def preferred_loader_script():
 
 
 def _stop_installed_providers(*, required=True, check_state=None):
-    if check_state is not None and MUSIC.name not in check_state['files']:
+    if check_state is not None and not any(lib.name in check_state['files'] for lib in PROVIDER_LIBS):
         return False
-    if not MUSIC.is_file():
+    if not any(lib.is_file() for lib in PROVIDER_LIBS):
         return False
     script = preferred_loader_script()
     if not script.is_file():
@@ -2053,6 +2149,12 @@ def restore_original(state, stopped_spotlight=False):
         # States written by earlier versions do not list newer auxiliary files.
         if not state['auxiliary_existed'].get(path.name, False):
             path.unlink(missing_ok=True)
+    if CALL_CONTAINER_COPY.is_file() or CALL_CONTAINER_COPY.is_symlink():
+        CALL_CONTAINER_COPY.unlink(missing_ok=True)
+        try:
+            CALL_CONTAINER_COPY.parent.rmdir()
+        except OSError:
+            pass
 
 
 def sync_allow_unverified_file(enabled=None):
@@ -2162,6 +2264,7 @@ def install():
         replace_file(SOURCE / 'island.dylib', ROOT / 'island.dylib', 0o755)
         replace_file(SOURCE / 'loader.py', ROOT / 'loader.py', 0o644)
         replace_file(SOURCE / MUSIC.name, MUSIC, 0o755)
+        replace_file(SOURCE / CALL.name, CALL, 0o755)
         sync_allow_unverified_file()
         for domain, key, value in active_preferences():
             write_preference(domain, key, {'present': True, 'value': value})
@@ -7031,6 +7134,16 @@ void mi_store_optional_tag(void *enum_addr, unsigned which_case, const void *wra
 }
 #endif
 
+#ifdef MACISLAND_CATALYST_PROVIDER
+extern void mi_facetime_body(void);
+
+static void (*const mi_witness_entries[1])(void) = {
+    mi_facetime_body,
+};
+
+__attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[1];
+#define MI_WITNESS_ENTRY_COUNT 1u
+#else
 extern void mi_surface_body(void);
 extern void mi_clock_body_1(void);
 extern void mi_clock_body_2(void);
@@ -7056,9 +7169,11 @@ static void (*const mi_witness_entries[10])(void) = {
 };
 
 __attribute__((visibility("hidden"))) uintptr_t mi_saved_bodies[10];
+#define MI_WITNESS_ENTRY_COUNT 10u
+#endif
 
 uintptr_t mi_prepare_witness_body(uint32_t index, uintptr_t *slot, uint32_t discriminator) {
-    if (index >= 10) return 0;
+    if (index >= MI_WITNESS_ENTRY_COUNT) return 0;
     void (*entry)(void) = mi_witness_entries[index];
 #if __has_feature(ptrauth_calls)
     uintptr_t context = ptrauth_blend_discriminator(slot, discriminator);
@@ -7131,6 +7246,29 @@ MI_WITNESS_TRAMPOLINE _mi_banner_body, 56, _mi_banner_body_result
 MI_WITNESS_TRAMPOLINE _mi_airdrop_body, 64, _mi_airdrop_body_result
 MI_WITNESS_TRAMPOLINE _mi_airdrop_platter_body, 72, _mi_airdrop_platter_body_result
 MACISLAND_PROVIDER_BODY_S
+
+  cat > "$SCRATCH/call-body.S" <<'MACISLAND_CALL_BODY_S'
+.text
+
+.p2align 2
+.globl _mi_facetime_body
+_mi_facetime_body:
+    pacibsp
+    stp x20, x19, [sp, #-32]!
+    stp x29, x30, [sp, #16]
+    add x29, sp, #16
+    mov x19, x8
+    adrp x16, _mi_saved_bodies@PAGE
+    add x16, x16, _mi_saved_bodies@PAGEOFF
+    ldr x16, [x16, #0]
+    blraaz x16
+    mov x0, x20
+    mov x1, x19
+    bl _mi_facetime_body_result
+    ldp x29, x30, [sp, #16]
+    ldp x20, x19, [sp], #32
+    retab
+MACISLAND_CALL_BODY_S
 
   cat > "$SCRATCH/witness.swift" <<'MACISLAND_WITNESS_SWIFT'
 import AppKit
@@ -9330,6 +9468,555 @@ func installAirDropPatches() -> Int32 {
 #endif
 MACISLAND_AIRDROP_SWIFT
 
+  cat > "$SCRATCH/facetime.swift" <<'MACISLAND_FACETIME_SWIFT'
+import Darwin
+import Foundation
+import SwiftUI
+import UIKit
+import os
+
+// Mac Catalyst provider layout patch for FaceTime / MacInCallService
+// (`com.apple.InCallService`).
+//
+// In FaceTimeMac.ActivityExpandedView.body, Apple constrains the expanded call card
+// (CallNotificationView, NoticeNotificationView, NoticeView, DialPromptView) to
+// CallNotificationView.Constants.width (285pt):
+//   - Branch 0 (override / compact): ._FlexFrameLayout(maxWidth: 285).fixedSize(horizontal: true, vertical: false)
+//   - Branch 1 (standard expanded):  ._FrameLayout(width: 285)
+//
+// Inside CallNotificationView, CommunicationsUI.AvoidsObstruction shifts only the
+// title/subtitle VStack below the 38pt physical notch, assuming the 44x44pt contact
+// avatar sits in the left wing and trailing controls (info button or incoming-call
+// Decline/Accept buttons) sit in the right wing. Because MenuBarAgent's 384pt platter
+// centers the 285pt card, the avatar and trailing controls collide with the 220pt
+// MacBook camera notch while leaving ~50pt dead black wings on each side.
+//
+// Widening ActivityExpandedView to notchWidth + 216pt (436pt on a 220pt notch ->
+// 108pt per wing) places the avatar cleanly in the left wing, clears both single
+// trailing controls ((i)) and dual incoming-call buttons (Decline + Accept, 100pt)
+// in the right wing, and spreads HUDControlsView's 5 bottom buttons evenly across
+// the platter with zero dead black wings—while preserving Apple's native 285pt width
+// on external non-notched displays.
+
+private let faceTimeExpandedMangle = "11FaceTimeMac20ActivityExpandedViewV"
+private let faceTimeExecutable =
+  "/System/Library/CoreServices/MacInCallService.app/Contents/MacOS/MacInCallService"
+// 2 * (16pt outer padding + 38pt Decline + 8pt gap + 38pt Accept + 8pt notch clearance) = 216pt
+// -> 436pt on a 220pt notch (108pt per wing).
+let faceTimeExpandedWingSpan: CGFloat = 216
+
+private let faceTimeReadiness = OSAllocatedUnfairLock<Int32>(initialState: 0)
+
+@_silgen_name("mi_is_supported_build") private func rightBuild() -> Bool
+@_silgen_name("mi_is_writable_region") private func rawIsWritableRegion(
+  _ address: UnsafeRawPointer, _ bytes: Int
+) -> Bool
+@_silgen_name("mi_type_layout_size") private func typeLayoutSize(_ type: Any.Type) -> Int
+@_silgen_name("mi_prepare_witness_body") private func prepareWitnessBody(
+  _ index: UInt32, _ slot: UnsafeMutablePointer<UInt>, _ discriminator: UInt32
+) -> UInt
+
+@_silgen_name("swift_reflectionMirror_recursiveCount") private func fieldCount(_ type: Any.Type)
+  -> Int
+@_silgen_name("swift_reflectionMirror_recursiveChildMetadata") private func fieldType(
+  _ t: Any.Type, _ i: Int, _ d: UnsafeMutableRawPointer
+) -> Any.Type
+@_silgen_name("swift_reflectionMirror_recursiveChildOffset") private func fieldOffset(
+  _ t: Any.Type, _ i: Int
+) -> Int
+
+private struct ReflectionFieldMetadata {
+  var name: UnsafePointer<CChar>? = nil
+  var freeName: (@convention(c) (UnsafePointer<CChar>?) -> Void)? = nil
+  var isStrong: Bool = false
+  var isVar: Bool = false
+}
+
+private func fieldInfo(_ type: Any.Type, _ name: String) -> (Int, Any.Type)? {
+  for index in 0..<fieldCount(type) {
+    var metadata = ReflectionFieldMetadata()
+    let field = withUnsafeMutablePointer(to: &metadata) { fieldType(type, index, $0) }
+    let matches = metadata.name.map { String(cString: $0) == name } ?? false
+    if let free = metadata.freeName { free(metadata.name) }
+    if matches { return (fieldOffset(type, index), field) }
+  }
+  return nil
+}
+
+private func genericTypeArguments(_ type: Any.Type, count: Int) -> [Any.Type] {
+  let metadata = unsafeBitCast(type, to: UnsafeRawPointer.self)
+  return (0..<count).map { index in
+    let arg = metadata.advanced(by: 16 + index * MemoryLayout<UnsafeRawPointer>.size)
+      .load(as: UnsafeRawPointer.self)
+    return unsafeBitCast(arg, to: Any.Type.self)
+  }
+}
+
+private func witnessTable(_ t: any View.Type) -> UnsafeMutablePointer<UInt> {
+  var t = t
+  return withUnsafeBytes(of: &t) {
+    $0.load(
+      fromByteOffset: MemoryLayout<UnsafeRawPointer>.size, as: UnsafeMutablePointer<UInt>.self)
+  }
+}
+
+private func isWritableRegion(_ p: UnsafeMutablePointer<UInt>, bytes: Int) -> Bool {
+  rawIsWritableRegion(UnsafeRawPointer(p), bytes)
+}
+
+struct FaceTimeNotchMetrics: Equatable {
+  let width: CGFloat
+  let height: CGFloat
+  let centeredDisplayWidth: CGFloat
+}
+
+private struct FaceTimeExpandedPatchPlan {
+  let condTagOffset: Int
+  let flexMinWidthOffset: Int
+  let flexIdealWidthOffset: Int
+  let flexMaxWidthOffset: Int
+  let frameWidthOffset: Int
+}
+
+private nonisolated(unsafe) var faceTimePlan: FaceTimeExpandedPatchPlan?
+private nonisolated(unsafe) var faceTimeInstalledSlots: [(UnsafeMutablePointer<UInt>, UInt, UInt)] =
+  []
+private nonisolated(unsafe) var faceTimeHandler:
+  ((UnsafeRawPointer, UnsafeMutableRawPointer) -> Void)?
+
+private func screenNotchMetrics(_ screen: NSObject) -> FaceTimeNotchMetrics? {
+  let safeSel = NSSelectorFromString("safeAreaInsets")
+  let leftSel = NSSelectorFromString("auxiliaryTopLeftArea")
+  let rightSel = NSSelectorFromString("auxiliaryTopRightArea")
+  let frameSel = NSSelectorFromString("frame")
+  guard screen.responds(to: safeSel),
+    screen.responds(to: leftSel),
+    screen.responds(to: rightSel),
+    screen.responds(to: frameSel)
+  else { return nil }
+
+  typealias InsetsFn = @convention(c) (AnyObject, Selector) -> UIEdgeInsets
+  typealias RectFn = @convention(c) (AnyObject, Selector) -> CGRect
+  let getInsets = unsafeBitCast(screen.method(for: safeSel), to: InsetsFn.self)
+  let getLeft = unsafeBitCast(screen.method(for: leftSel), to: RectFn.self)
+  let getRight = unsafeBitCast(screen.method(for: rightSel), to: RectFn.self)
+  let getFrame = unsafeBitCast(screen.method(for: frameSel), to: RectFn.self)
+
+  let insets = getInsets(screen, safeSel)
+  guard insets.top > 0 else { return nil }
+  let left = getLeft(screen, leftSel)
+  let right = getRight(screen, rightSel)
+  let frame = getFrame(screen, frameSel)
+  guard left.width > 0, right.width > 0 else { return nil }
+  let notchWidth = right.minX - left.maxX
+  guard notchWidth > 0 else { return nil }
+  let mid = (left.maxX + right.minX) * 0.5
+  let centeredWidth = 2 * min(mid - frame.minX, frame.maxX - mid)
+  guard centeredWidth > 0 else { return nil }
+  return FaceTimeNotchMetrics(
+    width: notchWidth, height: insets.top, centeredDisplayWidth: centeredWidth)
+}
+
+private func physicalNotchScreens() -> [FaceTimeNotchMetrics] {
+  guard let cls = NSClassFromString("NSScreen") as? NSObject.Type else { return [] }
+  let screensSel = NSSelectorFromString("screens")
+  guard cls.responds(to: screensSel),
+    let screens = cls.perform(screensSel)?.takeUnretainedValue() as? [NSObject]
+  else { return [] }
+  return screens.compactMap(screenNotchMetrics)
+}
+
+private func mainScreenNotchMetrics() -> FaceTimeNotchMetrics? {
+  guard let cls = NSClassFromString("NSScreen") as? NSObject.Type else { return nil }
+  let mainSel = NSSelectorFromString("mainScreen")
+  if cls.responds(to: mainSel),
+    let main = cls.perform(mainSel)?.takeUnretainedValue() as? NSObject
+  {
+    return screenNotchMetrics(main)
+  }
+  let screensSel = NSSelectorFromString("screens")
+  if cls.responds(to: screensSel),
+    let first = (cls.perform(screensSel)?.takeUnretainedValue() as? [NSObject])?.first
+  {
+    return screenNotchMetrics(first)
+  }
+  return nil
+}
+
+func matchFaceTimeNotch(
+  obstructionSize: CGSize, screens: [FaceTimeNotchMetrics]
+) -> FaceTimeNotchMetrics? {
+  guard obstructionSize.width.isFinite, obstructionSize.height.isFinite,
+    obstructionSize.width > 0, obstructionSize.height > 0
+  else { return nil }
+  for screen in screens {
+    guard screen.width > 0, screen.height > 0 else { continue }
+    if abs(screen.width - obstructionSize.width) <= 4
+      && abs(screen.height - obstructionSize.height) <= 4
+    {
+      return screen
+    }
+  }
+  return nil
+}
+
+func faceTimeTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {
+  min(notchWidth + faceTimeExpandedWingSpan, centeredDisplayWidth)
+}
+
+private enum SceneObstructionState {
+  case obstructed(CGSize)
+  case detached
+  case unknown
+}
+
+private func isDetachedObstructionLocation(_ raw: Any?) -> Bool {
+  guard let raw else { return false }
+  if let data = raw as? Data {
+    if let json = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) {
+      if let dict = json as? [String: Any] { return dict["noObstruction"] != nil }
+      if let str = json as? String { return str == "noObstruction" }
+    }
+    if let text = String(data: data, encoding: .utf8) {
+      return text.contains("noObstruction")
+    }
+    return false
+  }
+  if let dict = raw as? [String: Any] { return dict["noObstruction"] != nil }
+  if let str = raw as? String { return str == "noObstruction" }
+  return false
+}
+
+private func expandedSceneObstructionState() -> SceneObstructionState {
+  guard Thread.isMainThread else { return .unknown }
+  let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    .filter { $0.session.role.rawValue == "integratedExpanded" }
+  guard !scenes.isEmpty else { return .unknown }
+
+  func priority(_ state: UIScene.ActivationState) -> Int {
+    switch state {
+    case .foregroundActive: return 0
+    case .foregroundInactive: return 1
+    case .background: return 2
+    case .unattached: return 3
+    @unknown default: return 4
+    }
+  }
+
+  let fbsSel = NSSelectorFromString("_FBSScene")
+  let settingsSel = NSSelectorFromString("settings")
+  let rectSel = NSSelectorFromString("integratedObstructionRect")
+  let locSel = NSSelectorFromString("integratedObstructionLocation")
+
+  var sawDetached = false
+  for scene in scenes.sorted(by: { priority($0.activationState) < priority($1.activationState) }) {
+    guard scene.responds(to: fbsSel),
+      let fbs = scene.perform(fbsSel)?.takeUnretainedValue() as? NSObject,
+      fbs.responds(to: settingsSel),
+      let settings = fbs.perform(settingsSel)?.takeUnretainedValue() as? NSObject
+    else { continue }
+
+    if settings.responds(to: locSel),
+      let loc = settings.perform(locSel)?.takeUnretainedValue(),
+      isDetachedObstructionLocation(loc)
+    {
+      sawDetached = true
+      continue
+    }
+
+    if settings.responds(to: rectSel),
+      let rawRect = settings.perform(rectSel)?.takeUnretainedValue() as? NSValue
+    {
+      let rect = rawRect.cgRectValue
+      if rect.width.isFinite, rect.height.isFinite, rect.width > 0, rect.height > 0 {
+        return .obstructed(rect.size)
+      }
+    }
+  }
+  return sawDetached ? .detached : .unknown
+}
+
+private func activeFaceTimeNotch() -> FaceTimeNotchMetrics? {
+  switch expandedSceneObstructionState() {
+  case .detached:
+    return nil
+  case .obstructed(let obsSize):
+    return matchFaceTimeNotch(obstructionSize: obsSize, screens: physicalNotchScreens())
+  case .unknown:
+    return mainScreenNotchMetrics()
+  }
+}
+
+private func resolveFaceTimeExpandedPlan(
+  _ bodyType: Any.Type, totalSize: Int
+) -> FaceTimeExpandedPatchPlan? {
+  var current = bodyType
+  var baseOffset = 0
+  while String(reflecting: current).hasPrefix("SwiftUI.ModifiedContent<") {
+    guard let contentField = fieldInfo(current, "content") else { return nil }
+    baseOffset += contentField.0
+    current = contentField.1
+  }
+  guard String(reflecting: current).hasPrefix("SwiftUI._ConditionalContent<") else { return nil }
+
+  let branches = genericTypeArguments(current, count: 2)
+  let condSize = typeLayoutSize(current)
+  let payloadSize = max(typeLayoutSize(branches[0]), typeLayoutSize(branches[1]))
+  let condTagOffset = baseOffset + payloadSize
+  guard condSize == payloadSize + 1, condTagOffset >= 0, condTagOffset + 1 <= totalSize else {
+    return nil
+  }
+
+  // Branch 0: ModifiedContent<ModifiedContent<..., SwiftUI._FlexFrameLayout>, SwiftUI._FixedSizeLayout>
+  let b0 = branches[0]
+  guard String(reflecting: b0).hasPrefix("SwiftUI.ModifiedContent<"),
+    let b0FixedMod = fieldInfo(b0, "modifier"),
+    String(reflecting: b0FixedMod.1) == "SwiftUI._FixedSizeLayout",
+    let b0Inner = fieldInfo(b0, "content"),
+    String(reflecting: b0Inner.1).hasPrefix("SwiftUI.ModifiedContent<"),
+    let b0FlexMod = fieldInfo(b0Inner.1, "modifier"),
+    String(reflecting: b0FlexMod.1) == "SwiftUI._FlexFrameLayout",
+    let minW = fieldInfo(b0FlexMod.1, "minWidth"), minW.1 == CGFloat?.self,
+    let idealW = fieldInfo(b0FlexMod.1, "idealWidth"), idealW.1 == CGFloat?.self,
+    let maxW = fieldInfo(b0FlexMod.1, "maxWidth"), maxW.1 == CGFloat?.self
+  else { return nil }
+
+  let flexBase = baseOffset + b0Inner.0 + b0FlexMod.0
+  let flexMinOff = flexBase + minW.0
+  let flexIdealOff = flexBase + idealW.0
+  let flexMaxOff = flexBase + maxW.0
+
+  // Branch 1: ModifiedContent<..., SwiftUI._FrameLayout>
+  let b1 = branches[1]
+  guard String(reflecting: b1).hasPrefix("SwiftUI.ModifiedContent<"),
+    let b1FrameMod = fieldInfo(b1, "modifier"),
+    String(reflecting: b1FrameMod.1) == "SwiftUI._FrameLayout",
+    let widthField = fieldInfo(b1FrameMod.1, "width"), widthField.1 == CGFloat?.self
+  else { return nil }
+
+  let frameWidthOff = baseOffset + b1FrameMod.0 + widthField.0
+
+  let optSize = MemoryLayout<CGFloat?>.size
+  let optAlign = MemoryLayout<CGFloat?>.alignment
+  for off in [flexMinOff, flexIdealOff, flexMaxOff, frameWidthOff] {
+    guard off >= 0, off % optAlign == 0, off + optSize <= totalSize else { return nil }
+  }
+
+  return FaceTimeExpandedPatchPlan(
+    condTagOffset: condTagOffset,
+    flexMinWidthOffset: flexMinOff,
+    flexIdealWidthOffset: flexIdealOff,
+    flexMaxWidthOffset: flexMaxOff,
+    frameWidthOffset: frameWidthOff
+  )
+}
+
+@discardableResult
+private func applyFaceTimeExpandedWidthInMemory(
+  _ out: UnsafeMutableRawPointer,
+  plan: FaceTimeExpandedPatchPlan,
+  targetWidth: CGFloat?
+) -> CGFloat? {
+  guard let target = targetWidth, target.isFinite, target > 0 else { return nil }
+  let tag = out.load(fromByteOffset: plan.condTagOffset, as: UInt8.self)
+  if tag == 0 {
+    let maxPtr = out.advanced(by: plan.flexMaxWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    guard let current = maxPtr.pointee, current.isFinite, current >= 200, current < target else {
+      return nil
+    }
+    let minPtr = out.advanced(by: plan.flexMinWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    let idealPtr = out.advanced(by: plan.flexIdealWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    minPtr.pointee = target
+    idealPtr.pointee = target
+    maxPtr.pointee = target
+    return target
+  }
+  if tag == 1 {
+    let widthPtr = out.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self)
+    guard let current = widthPtr.pointee, current.isFinite, current >= 200, current < target else {
+      return nil
+    }
+    widthPtr.pointee = target
+    return target
+  }
+  return nil
+}
+
+private func prepareFaceTimeHooks<V: View>(_ expandedType: V.Type) -> Int32 {
+  if !faceTimeInstalledSlots.isEmpty { return 1 }
+  guard
+    let plan = resolveFaceTimeExpandedPlan(V.Body.self, totalSize: MemoryLayout<V.Body>.size),
+    let req = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "$s7SwiftUI4ViewP4body4BodyQzvgTq")
+  else { return -3 }
+
+  let slot = witnessTable(expandedType) + 6
+  guard isWritableRegion(slot, bytes: MemoryLayout<UInt>.size) else { return -4 }
+
+  let discriminator = req.load(as: UInt32.self) >> 16
+  let replacement = prepareWitnessBody(0, slot, discriminator)
+  guard replacement != 0 else { return -5 }
+
+  faceTimePlan = plan
+  faceTimeHandler = { _, out in
+    guard let plan = faceTimePlan, let notch = activeFaceTimeNotch() else { return }
+    let target = faceTimeTargetWidth(
+      notchWidth: notch.width, centeredDisplayWidth: notch.centeredDisplayWidth)
+    applyFaceTimeExpandedWidthInMemory(out, plan: plan, targetWidth: target)
+  }
+
+  faceTimeInstalledSlots = [(slot, slot.pointee, replacement)]
+  slot.pointee = replacement
+  return 1
+}
+
+func installFaceTimePatches() -> Int32 {
+  guard let expanded = _typeByName(faceTimeExpandedMangle) as? any View.Type else { return -2 }
+  func open<V: View>(_ t: V.Type) -> Int32 { prepareFaceTimeHooks(t) }
+  return open(expanded)
+}
+
+@_cdecl("mi_facetime_enable") public func enableFaceTime() -> Int32 {
+  guard rightBuild(), Bundle.main.executablePath == faceTimeExecutable else { return -1 }
+  DispatchQueue.main.async {
+    let result = installFaceTimePatches()
+    faceTimeReadiness.withLock { $0 = result }
+  }
+  return 0
+}
+
+@_cdecl("mi_facetime_status") public func faceTimeStatus() -> Int32 {
+  faceTimeReadiness.withLock { $0 }
+}
+
+@_cdecl("mi_facetime_body_result") public func adjustFaceTimeBody(
+  _ native: UnsafeRawPointer, _ out: UnsafeMutableRawPointer
+) {
+  faceTimeHandler?(native, out)
+}
+
+#if MACISLAND_TESTING
+@_cdecl("mi_facetime_self_test") public func runFaceTimeSelfTest() -> Int32 {
+  let first = installFaceTimePatches()
+  let second = installFaceTimePatches()
+  guard first == 1, second == 1 else { return -1 }
+
+  let macBook = [FaceTimeNotchMetrics(width: 220, height: 38, centeredDisplayWidth: 1800)]
+  guard
+    matchFaceTimeNotch(obstructionSize: CGSize(width: 222, height: 40), screens: macBook)
+      == macBook[0],
+    matchFaceTimeNotch(obstructionSize: CGSize(width: 59, height: 32), screens: macBook) == nil,
+    matchFaceTimeNotch(obstructionSize: CGSize(width: 126, height: 37), screens: macBook) == nil,
+    matchFaceTimeNotch(obstructionSize: .zero, screens: macBook) == nil,
+    faceTimeTargetWidth(notchWidth: 220, centeredDisplayWidth: 1800) == 436,
+    faceTimeTargetWidth(notchWidth: 220, centeredDisplayWidth: 400) == 400,
+    isDetachedObstructionLocation("{\"noObstruction\":{}}".data(using: .utf8)),
+    !isDetachedObstructionLocation("{\"midXMinY\":{}}".data(using: .utf8))
+  else { return -10 }
+
+  @ViewBuilder func sampleExpandedBranch(compact: Bool, width: CGFloat) -> some View {
+    if compact {
+      Group { Text("Call") }
+        .frame(maxWidth: width)
+        .fixedSize(horizontal: true, vertical: false)
+    } else {
+      Group { Text("Call") }
+        .frame(width: width)
+    }
+  }
+  func sampleExpandedView(compact: Bool, width: CGFloat) -> some View {
+    sampleExpandedBranch(compact: compact, width: width)
+      .preferredColorScheme(.dark)
+  }
+
+  func verifyBranch<V: View>(
+    _ view: V,
+    targetWidth: CGFloat?,
+    expectedApplied: CGFloat?,
+    verify: (UnsafeMutableRawPointer, FaceTimeExpandedPatchPlan) -> Bool
+  ) -> Bool {
+    guard let plan = resolveFaceTimeExpandedPlan(V.self, totalSize: MemoryLayout<V>.size) else {
+      return false
+    }
+    var box = view
+    return withUnsafeMutablePointer(to: &box) { ptr -> Bool in
+      let raw = UnsafeMutableRawPointer(ptr)
+      let applied = applyFaceTimeExpandedWidthInMemory(raw, plan: plan, targetWidth: targetWidth)
+      guard applied == expectedApplied else { return false }
+      return verify(raw, plan)
+    }
+  }
+
+  // Branch 0 (compact): _FlexFrameLayout(maxWidth: 285).fixedSize(horizontal: true, vertical: false)
+  guard
+    verifyBranch(
+      sampleExpandedView(compact: true, width: 285),
+      targetWidth: 436,
+      expectedApplied: 436,
+      verify: { raw, plan in
+        raw.load(fromByteOffset: plan.condTagOffset, as: UInt8.self) == 0
+          && raw.advanced(by: plan.flexMinWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+          && raw.advanced(by: plan.flexIdealWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+          && raw.advanced(by: plan.flexMaxWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+      }
+    ),
+    // Branch 1 (standard expanded): _FrameLayout(width: 285) -> 436
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 285),
+      targetWidth: 436,
+      expectedApplied: 436,
+      verify: { raw, plan in
+        raw.load(fromByteOffset: plan.condTagOffset, as: UInt8.self) == 1
+          && raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == 436
+      }
+    ),
+    // External display (targetWidth == nil) keeps stock 285pt on both branches.
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 285),
+      targetWidth: nil,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 285
+      }
+    ),
+    verifyBranch(
+      sampleExpandedView(compact: true, width: 285),
+      targetWidth: nil,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.flexMaxWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 285
+          && raw.advanced(by: plan.flexMinWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee
+            == nil
+      }
+    ),
+    // Already wider than target (500pt) -> untouched.
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 500),
+      targetWidth: 436,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 500
+      }
+    ),
+    // Narrow non-card width (< 200pt) -> untouched.
+    verifyBranch(
+      sampleExpandedView(compact: false, width: 120),
+      targetWidth: 436,
+      expectedApplied: nil,
+      verify: { raw, plan in
+        raw.advanced(by: plan.frameWidthOffset).assumingMemoryBound(to: CGFloat?.self).pointee == 120
+      }
+    )
+  else { return -11 }
+
+  return 1
+}
+#endif
+MACISLAND_FACETIME_SWIFT
+
   cat > "$SCRATCH/spotlight.m" <<'MACISLAND_SPOTLIGHT_M'
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
@@ -9352,7 +10039,7 @@ extern bool mi_is_writable_region(const void *address, size_t bytes);
 // inside Siri AI selects Apple's hardware path without changing global
 // MobileGestalt answers or hooking any method.
 //
-// On 26C5035r, 26C5047e, 26C5056a, and 26C60 the cached fast path is:
+// On 26C5035r, 26C5047e, 26C5056a, 26C60, and 26D5036g the cached fast path is:
 //   adrp x8, sOnce@PAGE;  ldr x8, [x8, sOnce@PAGEOFF]; cmn x8, #1; b.ne slow
 //   adrp x8, sSupports@PAGE; ldrb w0, [x8, sSupports@PAGEOFF]; ret
 static atomic_int state;
@@ -9430,6 +10117,22 @@ MACISLAND_SPOTLIGHT_M
     -o "$SCRATCH/notch-music.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-music.dylib"
   /usr/bin/codesign --verify --strict "$SCRATCH/notch-music.dylib"
+  CATALYST_TRIPLE="${TARGET_ARCH}-apple-ios27.2-macabi"
+  SDK_PATH="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+  /usr/bin/xcrun clang -target "$CATALYST_TRIPLE" -isysroot "$SDK_PATH" -Wall -Wextra -Werror \
+    -DMACISLAND_CATALYST_PROVIDER -I"$SCRATCH" \
+    -c "$SCRATCH/provider-abi.c" -o "$SCRATCH/provider-abi-call.o"
+  /usr/bin/xcrun clang -target "$CATALYST_TRIPLE" -isysroot "$SDK_PATH" \
+    -c "$SCRATCH/call-body.S" -o "$SCRATCH/call-body.o"
+  /usr/bin/xcrun swiftc -target "$CATALYST_TRIPLE" -sdk "$SDK_PATH" \
+    -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
+    -module-name MacIslandCall \
+    -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
+    "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
+    -o "$SCRATCH/notch-call.dylib"
+  /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"
+  /usr/bin/codesign --verify --strict "$SCRATCH/notch-call.dylib"
   if [[ "$MODE" == --check ]]; then
     /usr/bin/python3 "$SCRATCH/loader.py" --doctor
     echo "Loader syntax, native build, and signature checks passed. No installation or preference changes."
