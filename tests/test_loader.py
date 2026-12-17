@@ -356,6 +356,32 @@ class StrategyTests(unittest.TestCase):
             self.assertEqual(state["music"], "77@t")
             self.assertEqual(state["clock"], "88@t")
 
+    def test_inject_leaves_a_fresh_on_demand_provider_for_the_watcher(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            library = Path(scratch) / "island.dylib"
+            library.touch()
+            state = {"airdrop": "5@old"}
+            with patch.object(loader, "LIBRARY", str(library)), \
+                 patch.object(loader, "require_supported_build"), \
+                 patch.object(loader, "amfi_globally_disabled", return_value=False), \
+                 patch.object(loader, "find_lldb", return_value="/test/lldb"), \
+                 patch.object(loader.subprocess, "check_output", return_value="status: disabled"), \
+                 patch.object(loader, "menu_bar_agent_pid", return_value=123), \
+                 patch.object(loader, "is_traced", return_value=False), \
+                 patch.object(loader, "music_pid", return_value=None), \
+                 patch.object(loader, "clock_pid", return_value=None), \
+                 patch.object(loader, "spotlight_pid", return_value=None), \
+                 patch.object(loader, "banner_pid", return_value=None), \
+                 patch.object(loader, "airdrop_pid", return_value="44"), \
+                 patch.object(loader, "facetime_pid", return_value=None), \
+                 patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
+                 patch.object(loader, "process_age", return_value=3), \
+                 patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
+                 patch.object(loader, "debugger_load", return_value=456):
+                loader.inject(state, launch_music=False)
+            self.assertNotIn("airdrop", [call.args[0].name for call in prep.call_args_list])
+            self.assertNotIn("airdrop", state)
+
     def test_shared_writable_install_is_rejected_before_loading_either_patch(self):
         with tempfile.TemporaryDirectory() as scratch:
             directory = Path(scratch)
@@ -435,7 +461,7 @@ class StrategyTests(unittest.TestCase):
 
 class EnsureTests(unittest.TestCase):
     def run_ensure(self, state, *, menubar="10@a", music=None, spotlight=None, build=None, music_library=False,
-                   overloaded=False):
+                   overloaded=False, airdrop=None, airdrop_age=None):
         with tempfile.TemporaryDirectory() as scratch:
             library = Path(scratch) / "island.dylib"
             library.touch()
@@ -449,15 +475,18 @@ class EnsureTests(unittest.TestCase):
                      patch.object(loader, "clock_pid", return_value=None), \
                      patch.object(loader, "spotlight_pid", return_value="3"), \
                      patch.object(loader, "banner_pid", return_value=None), \
-                     patch.object(loader, "airdrop_pid", return_value=None), \
+                     patch.object(loader, "airdrop_pid", return_value="4" if airdrop else None), \
                      patch.object(loader, "facetime_pid", return_value=None), \
                      patch.object(loader, "process_identity",
-                                  side_effect=lambda pid: {1: menubar, "2": music, "3": spotlight}.get(pid)), \
+                                  side_effect=lambda pid: {1: menubar, "2": music, "3": spotlight,
+                                                           "4": airdrop}.get(pid)), \
+                     patch.object(loader, "process_age", return_value=airdrop_age), \
                      patch.object(loader, "find_lldb", return_value="/test/lldb"), \
                      patch.object(loader, "system_overloaded", return_value=overloaded), \
                      patch.object(loader, "inject") as inject, \
                      patch.object(loader, "prepare_spec_safely",
-                                  side_effect=lambda spec, *a, **k: "2" if spec.name == "music" else "3") as prep, \
+                                  side_effect=lambda spec, *a, **k: {"music": "2", "airdrop": "4"}.get(
+                                      spec.name, "3")) as prep, \
                      patch("sys.stdout", new=io.StringIO()), patch("sys.stderr", new=io.StringIO()):
                     loader.ensure()
                 self.prepared = [call.args[0].name for call in prep.call_args_list]
@@ -487,6 +516,25 @@ class EnsureTests(unittest.TestCase):
         state, _, _ = self.run_ensure(state, music="2@b", music_library=True)
         self.assertEqual(self.prepared, ["music"])
         self.assertNotIn("load_deferred", state)
+
+    def test_fresh_airdrop_prompt_is_not_attached_until_it_settles(self):
+        young = loader.ON_DEMAND_SETTLE_SECONDS - 1
+        state, _, prepare = self.run_ensure({"menubar": "10@a", "music": "2@b"}, music="2@b",
+                                            music_library=True, airdrop="4@c", airdrop_age=young)
+        prepare.assert_not_called()
+        self.assertNotIn("airdrop_attempts", state)
+        self.assertEqual(state["airdrop_settling"], "4@c")
+        state, _, _ = self.run_ensure(state, music="2@b", music_library=True,
+                                      airdrop="4@c", airdrop_age=loader.ON_DEMAND_SETTLE_SECONDS)
+        self.assertEqual(self.prepared, ["airdrop"])
+        self.assertEqual(state["airdrop"], "4@c")
+        self.assertNotIn("airdrop_settling", state)
+
+    def test_on_demand_provider_with_unreadable_age_is_left_alone(self):
+        state, _, prepare = self.run_ensure({"menubar": "10@a", "music": "2@b"}, music="2@b",
+                                            music_library=True, airdrop="4@c", airdrop_age=None)
+        prepare.assert_not_called()
+        self.assertNotIn("airdrop_attempts", state)
 
     def test_restart_loop_is_paused(self):
         now = loader.time.time()
@@ -893,6 +941,33 @@ class LoadTests(unittest.TestCase):
     def test_unreadable_load_average_does_not_block_patching(self):
         with patch.object(loader.os, "getloadavg", side_effect=OSError):
             self.assertFalse(loader.system_overloaded())
+
+
+class ProcessAgeTests(unittest.TestCase):
+    def age(self, text, returncode=0):
+        done = subprocess.CompletedProcess([], returncode, stdout=text, stderr="")
+        with patch.object(loader.subprocess, "run", return_value=done):
+            return loader.process_age("7")
+
+    def test_ps_elapsed_time_formats(self):
+        self.assertEqual(self.age("00:00\n"), 0)
+        self.assertEqual(self.age("  17:53\n"), 17 * 60 + 53)
+        self.assertEqual(self.age("06:00:55\n"), 6 * 3600 + 55)
+        self.assertEqual(self.age("01-06:00:55\n"), 86400 + 6 * 3600 + 55)
+
+    def test_unreadable_age(self):
+        self.assertIsNone(self.age("", returncode=1))
+        self.assertIsNone(self.age("garbage\n"))
+        self.assertIsNone(loader.process_age(None))
+
+    def test_only_on_demand_providers_wait(self):
+        specs = {spec.name: spec for spec in loader.PROVIDERS}
+        self.assertEqual({name for name, spec in specs.items() if spec.on_demand}, {"airdrop", "facetime"})
+        with patch.object(loader, "process_age", return_value=1):
+            self.assertTrue(loader.provider_settling(specs["airdrop"], "7"))
+            self.assertFalse(loader.provider_settling(specs["banner"], "7"))
+        with patch.object(loader, "process_age", return_value=loader.ON_DEMAND_SETTLE_SECONDS):
+            self.assertFalse(loader.provider_settling(specs["airdrop"], "7"))
 
 
 class DiagnosticsAndWatcherTests(unittest.TestCase):
