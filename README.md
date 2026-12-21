@@ -109,3 +109,9 @@ python3 -m unittest discover -s tests
 ## Credits
 
 Based on [MakrSas/MacIsland](https://github.com/MakrSas/MacIsland/tree/a54047f69eceb4eaabd4f80034166fe23c8a0e7e) (`a54047f69eceb4eaabd4f80034166fe23c8a0e7e`) with upstream native discovery credited to [@itspdfu](https://x.com/itspdfu). Not affiliated with Apple. Loader safety and NSScreen signature checks were informed by [mtaipan/MacIsland](https://github.com/mtaipan/MacIsland/commit/918774cd924bd8192346932299e1b96b66a177ab), [lovefromrimu/Notch2Island](https://github.com/lovefromrimu/Notch2Island), and [ljmng7/DynamicEnabler](https://github.com/ljmng7/DynamicEnabler).
+
+
+## License
+
+[MIT + NO CLAUDE (MITNC-1.0)](LICENSE).
+See [LICENSE-SCOPE.md](LICENSE-SCOPE.md) for third-party and upstream exclusions.
