@@ -110,7 +110,6 @@ typedef struct {
     NSUInteger obstructionFamily;
     NSSize viewport;
     MacIslandNotchAvoidance policy;
-    CGFloat shortHeight;
     BOOL applies;
     NSData *patchedMargins;
     NSValue *patchedMin;

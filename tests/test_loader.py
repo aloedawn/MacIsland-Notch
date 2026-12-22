@@ -543,6 +543,15 @@ class EnsureTests(unittest.TestCase):
             inject2.assert_not_called()
             self.assertNotIn("unverified_build", state)
 
+    def test_unverified_build_log_names_the_setting_that_allowed_it(self):
+        for source, expected in (("env", loader.ALLOW_UNVERIFIED_ENV), ("persisted", "persisted")):
+            with self.subTest(source=source), \
+                 patch.object(loader, "current_build", return_value="99A999"), \
+                 patch.object(loader, "unverified_build_source", return_value=source), \
+                 patch("sys.stderr", new=io.StringIO()) as err:
+                self.assertTrue(loader.automatic_patching_allowed({}))
+                self.assertIn(f"continuing because {expected}", err.getvalue())
+
     def test_print_status_and_build_cli_flags(self):
         for build in loader.SUPPORTED_BUILDS:
             with patch.object(loader, "current_build", return_value=build), \

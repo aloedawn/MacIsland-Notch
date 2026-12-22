@@ -103,6 +103,8 @@ if [[ "$MODE" != --uninstall ]]; then
 
   # @EMBED src/providers/call-body.S call-body.S MACISLAND_CALL_BODY_S
 
+  # @EMBED src/providers/reflection.swift reflection.swift MACISLAND_REFLECTION_SWIFT
+
   # @EMBED src/providers/witness.swift witness.swift MACISLAND_WITNESS_SWIFT
 
   # @EMBED src/providers/music.swift music.swift MACISLAND_MUSIC_SWIFT
@@ -144,7 +146,7 @@ if [[ "$MODE" != --uninstall ]]; then
     -c "$SCRATCH/provider-body.S" -o "$SCRATCH/provider-body.o"
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
-    "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
+    "$SCRATCH/reflection.swift" "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
     "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
     -Xlinker -undefined -Xlinker dynamic_lookup \
@@ -163,7 +165,7 @@ if [[ "$MODE" != --uninstall ]]; then
     -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
     -module-name MacIslandCall \
     -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
-    "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    "$SCRATCH/reflection.swift" "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
     -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
     -o "$SCRATCH/notch-call.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"

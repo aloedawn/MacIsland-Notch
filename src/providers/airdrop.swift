@@ -52,28 +52,15 @@ private nonisolated(unsafe) var airDropPlatterHandler:
 private nonisolated(unsafe) var airDropReadyHandler:
   ((UnsafeRawPointer, UnsafeMutableRawPointer) -> Void)?
 
-private func screenNotchMetrics(_ screen: NSScreen) -> (width: CGFloat, height: CGFloat, centeredDisplayWidth: CGFloat)? {
-  guard screen.safeAreaInsets.top > 0,
-    let left = screen.auxiliaryTopLeftArea,
-    let right = screen.auxiliaryTopRightArea
-  else { return nil }
-  let width = right.minX - left.maxX
-  guard width > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return (width, screen.safeAreaInsets.top, centeredWidth)
-}
-
 // Match the screen currently hosting the active menu bar / Live Activity:
 // if NSScreen.main is an external non-notched display, return nil so AirDrop
 // keeps Apple's native 274pt width on that external monitor.
-private func activeAirDropPlatterNotch() -> (width: CGFloat, height: CGFloat, centeredDisplayWidth: CGFloat)? {
+private func activeAirDropPlatterNotch() -> ScreenNotch? {
   if let main = NSScreen.main {
-    return screenNotchMetrics(main)
+    return screenNotch(main)
   }
   if let first = NSScreen.screens.first {
-    return screenNotchMetrics(first)
+    return screenNotch(first)
   }
   return nil
 }
@@ -96,7 +83,7 @@ func matchAirDropNotch(obstructionSize: CGSize, notchSizes: [CGSize]) -> CGSize?
 
 private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
   let notches = NSScreen.screens.compactMap { screen -> CGSize? in
-    guard let m = screenNotchMetrics(screen) else { return nil }
+    guard let m = screenNotch(screen) else { return nil }
     return CGSize(width: m.width, height: m.height)
   }
   return matchAirDropNotch(obstructionSize: obstructionSize, notchSizes: notches)
@@ -104,19 +91,6 @@ private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
 
 func compactAirDropTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {
   min(notchWidth + airDropCompactWingSpan, centeredDisplayWidth)
-}
-
-private func resolveDynamicPath(
-  _ root: Any.Type, _ names: [String], baseOffset: Int = 0
-) -> (offset: Int, type: Any.Type)? {
-  var current = root
-  var offset = baseOffset
-  for name in names {
-    guard let (childOffset, childType) = fieldInfo(current, name) else { return nil }
-    offset += childOffset
-    current = childType
-  }
-  return (offset, current)
 }
 
 private func resolveAirDropPlatterPlan(

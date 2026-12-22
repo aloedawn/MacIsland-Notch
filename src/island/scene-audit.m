@@ -188,7 +188,8 @@ void MacIslandEmitSceneAudit(NSString *auditPath, id settings, MacIslandSceneIns
                 @"top": MacIslandAuditNumber(snap.policy.top),
                 @"leading": MacIslandAuditNumber(snap.policy.leading),
                 @"trailing": MacIslandAuditNumber(snap.policy.trailing),
-                @"shortHeight": MacIslandAuditNumber(snap.shortHeight),
+                // Content is never dropped below the notch now; the key stays for log readers.
+                @"shortHeight": @0,
             },
             @"patched": @{
                 @"applied": @(snap.applies),

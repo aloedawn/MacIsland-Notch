@@ -104,19 +104,6 @@ private func resolveConcreteModifierType(_ desc: UnsafeRawPointer) -> (any ViewM
   return unsafeBitCast(meta, to: Any.Type.self) as? any ViewModifier.Type
 }
 
-private func resolveDynamicPath(
-  _ root: Any.Type, _ names: [String], baseOffset: Int = 0
-) -> (offset: Int, type: Any.Type)? {
-  var current = root
-  var offset = baseOffset
-  for name in names {
-    guard let (childOffset, childType) = fieldInfo(current, name) else { return nil }
-    offset += childOffset
-    current = childType
-  }
-  return (offset, current)
-}
-
 private func validateOptionalCGFloatOffset(_ offset: Int, totalSize: Int) -> Bool {
   offset >= 0
     && offset % MemoryLayout<CGFloat?>.alignment == 0

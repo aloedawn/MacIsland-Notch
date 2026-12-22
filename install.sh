@@ -195,6 +195,9 @@ REAPPLY_LIMIT = 3
 # point (LLDB's call return address), which re-runs main() inside the provider.
 PROVIDER_EXPR_TIMEOUT_US = 10_000_000
 PROVIDER_LLDB_TIMEOUT = 180
+# Results of an injected call that never reached the provider library's function.
+CALL_NO_SYMBOL = -100
+CALL_NOT_LOADED = -101
 # Automatic provider attaches wait while the 1-minute load average exceeds
 # this many runnable threads per CPU (indexing right after an OS update).
 HIGH_LOAD_PER_CPU = 2.0
@@ -307,13 +310,17 @@ def allow_unverified_path():
     return Path(LIBRARY).with_name(ALLOW_UNVERIFIED_FILE_NAME)
 
 
+def is_private_to_user(info, is_expected_type):
+    """Whether an lstat result is ours, of the expected type, and not shared-writable."""
+    return is_expected_type(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
 def has_persisted_allow_unverified():
-    path = allow_unverified_path()
     try:
-        info = path.lstat()
+        info = allow_unverified_path().lstat()
     except OSError:
         return False
-    return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not (info.st_mode & 0o022)
+    return is_private_to_user(info, stat.S_ISREG)
 
 
 def unverified_build_source(env=None):
@@ -403,46 +410,54 @@ def macho_slices(path):
     return []
 
 
+BEST_SLICE_SWIFT = """\
+import Darwin
+typealias BestSlice = @convention(c) (UnsafePointer<CChar>, @convention(block) (UnsafeRawPointer, UInt64, Int) -> Void) -> Int32
+guard let sym = dlsym(dlopen(nil, RTLD_NOW), "macho_best_slice") else { exit(2) }
+let bestSlice = unsafeBitCast(sym, to: BestSlice.self)
+let status = CommandLine.arguments[1].withCString { p in
+  bestSlice(p) { header, _, _ in
+    let cpu = header.load(fromByteOffset: 4, as: UInt32.self)
+    let subtype = header.load(fromByteOffset: 8, as: UInt32.self) & 0xffffff
+    print(cpu, subtype)
+  }
+}
+exit(status)
+"""
+
+
+def probe_best_slice(exe_path):
+    # type: (Path) -> Optional[Tuple[int, int]]
+    """Ask dyld which (cpu type, subtype) it would launch, or None if it cannot say."""
+    try:
+        probe = subprocess.run(
+            ["/usr/bin/xcrun", "swift", "-e", BEST_SLICE_SWIFT, str(exe_path)],
+            capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = (probe.stdout or "").strip().split()
+    if probe.returncode == 0 and len(parts) == 2 and all(p.isdecimal() for p in parts):
+        return int(parts[0]), int(parts[1])
+    return None
+
+
 def detect_executable_arch(executable=MENUBAR_EXE):
     # type: (str) -> Dict[str, Any]
     """Detect the arm64e slice macOS selects for executable (supports arm64e and arm64e.x1)."""
     exe_path = Path(executable)
     available = macho_slices(exe_path)
     if sys.platform == "darwin" and exe_path.is_file():
-        swift = (
-            "import Darwin\n"
-            "typealias BestSlice = @convention(c) ("
-            "UnsafePointer<CChar>, @convention(block) (UnsafeRawPointer, UInt64, Int) -> Void"
-            ") -> Int32\n"
-            "guard let sym = dlsym(dlopen(nil, RTLD_NOW), \"macho_best_slice\") else { exit(2) }\n"
-            "let bestSlice = unsafeBitCast(sym, to: BestSlice.self)\n"
-            "let status = CommandLine.arguments[1].withCString { p in\n"
-            "  bestSlice(p) { header, _, _ in\n"
-            "    let cpu = header.load(fromByteOffset: 4, as: UInt32.self)\n"
-            "    let subtype = header.load(fromByteOffset: 8, as: UInt32.self) & 0xffffff\n"
-            "    print(cpu, subtype)\n"
-            "  }\n"
-            "}\n"
-            "exit(status)\n"
-        )
-        try:
-            probe = subprocess.run(
-                ["/usr/bin/xcrun", "swift", "-e", swift, str(exe_path)],
-                capture_output=True, text=True, timeout=15,
-            )
-            parts = (probe.stdout or "").strip().split()
-            if probe.returncode == 0 and len(parts) == 2 and all(p.isdecimal() for p in parts):
-                cpu_type, cpu_subtype = int(parts[0]), int(parts[1])
-                arch = _arch_name_for_cpu(cpu_type, cpu_subtype)
-                return {
-                    "arch": arch,
-                    "supported": cpu_type == CPU_TYPE_ARM64 and cpu_subtype in ARM64E_SUBTYPES,
-                    "cpu_subtype": cpu_subtype,
-                    "available_slices": available,
-                    "source": "macho_best_slice",
-                }
-        except (OSError, subprocess.SubprocessError):
-            pass
+        best = probe_best_slice(exe_path)
+        if best is not None:
+            cpu_type, cpu_subtype = best
+            return {
+                "arch": _arch_name_for_cpu(cpu_type, cpu_subtype),
+                "supported": cpu_type == CPU_TYPE_ARM64 and cpu_subtype in ARM64E_SUBTYPES,
+                "cpu_subtype": cpu_subtype,
+                "available_slices": available,
+                "source": "macho_best_slice",
+            }
     arm64e_slices = [s for s in available if s in ARM64E_SUBTYPES.values()]
     if len(arm64e_slices) == 1:
         arch = arm64e_slices[0]
@@ -465,26 +480,12 @@ def detect_executable_arch(executable=MENUBAR_EXE):
 
 def installed_library_arches(target_arch=None):
     # type: (Optional[str]) -> Dict[str, Any]
-    island_path = Path(LIBRARY)
-    provider_path = island_path.with_name("notch-music.dylib")
-    call_path = island_path.with_name("notch-call.dylib")
-    island_slices = macho_slices(island_path) if island_path.is_file() else []
-    provider_slices = macho_slices(provider_path) if provider_path.is_file() else []
-    call_slices = macho_slices(call_path) if call_path.is_file() else []
-    mismatch = False
-    if target_arch:
-        if island_slices and target_arch not in island_slices:
-            mismatch = True
-        if provider_slices and target_arch not in provider_slices:
-            mismatch = True
-        if call_slices and target_arch not in call_slices:
-            mismatch = True
-    return {
-        "island": island_slices,
-        "provider": provider_slices,
-        "call": call_slices,
-        "mismatch": mismatch,
-    }
+    slices = {}
+    for key, name in (("island", None), ("provider", "notch-music.dylib"), ("call", "notch-call.dylib")):
+        path = Path(LIBRARY).with_name(name) if name else Path(LIBRARY)
+        slices[key] = macho_slices(path) if path.is_file() else []
+    mismatch = bool(target_arch) and any(found and target_arch not in found for found in slices.values())
+    return {**slices, "mismatch": mismatch}
 
 
 def require_supported_build():
@@ -503,8 +504,7 @@ def require_supported_build():
 def require_trusted_library(library):
     """Refuse to inject code from a shared-writable or redirected install path."""
     for path, expected in ((library.parent, stat.S_ISDIR), (library, stat.S_ISREG)):
-        info = path.lstat()
-        if not expected(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+        if not is_private_to_user(path.lstat(), expected):
             raise RuntimeError(
                 f"{path} must be owned by the current user, not be a symbolic link, "
                 "and not be group- or world-writable")
@@ -716,6 +716,13 @@ def has_library_mapping(vmmap_output, library):
     return False
 
 
+def is_library_mapped(pid, library, *, timeout):
+    mapped = subprocess.run(
+        ["/usr/bin/vmmap", "-w", str(pid)], capture_output=True, text=True, timeout=timeout,
+    )
+    return mapped.returncode == 0 and has_library_mapping(mapped.stdout, library)
+
+
 def menu_bar_agent_pid():
     """Return the current MenuBarAgent PID, or None while it is restarting."""
     try:
@@ -764,14 +771,10 @@ def legacy_main(library_path):
         subprocess.run([LAUNCHCTL, "kickstart", "-k", SERVICE], check=True)
     for _ in range(100):
         current_pid = menu_bar_agent_pid()
-        if current_pid and current_pid != previous_pid:
-            mapped = subprocess.run(
-                ["/usr/bin/vmmap", "-w", str(current_pid)],
-                capture_output=True, text=True, timeout=20,
-            )
-            if mapped.returncode == 0 and has_library_mapping(mapped.stdout, library_path):
-                print(f"MenuBarAgent started: {current_pid}", flush=True)
-                return current_pid
+        if (current_pid and current_pid != previous_pid
+                and is_library_mapped(current_pid, library_path, timeout=20)):
+            print(f"MenuBarAgent started: {current_pid}", flush=True)
+            return current_pid
         time.sleep(0.1)
     raise RuntimeError("MenuBarAgent did not report a verified patched PID")
 
@@ -821,11 +824,7 @@ def debugger_load(service, library_path, lldb, *, timeout=30):
             print(result.stdout, end="", flush=True)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            mapped = subprocess.run(
-                ["/usr/bin/vmmap", "-w", str(pid)], capture_output=True,
-                text=True, timeout=timeout,
-            )
-            if mapped.returncode == 0 and has_library_mapping(mapped.stdout, library_path):
+            if is_library_mapped(pid, library_path, timeout=timeout):
                 print(f"Verified injected library in PID {pid}", flush=True)
                 return pid
             time.sleep(0.2)
@@ -899,6 +898,27 @@ def provider_pid_getter(spec):
     return globals()[spec.pid_getter_name]
 
 
+def provider_identity(spec):
+    """Identity of the running provider, or None if it is absent or ambiguous."""
+    try:
+        return process_identity(provider_pid_getter(spec)())
+    except Exception:
+        return None
+
+
+def open_provider(spec, *, check):
+    subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle], check=check, timeout=15)
+
+
+def wait_for_provider_exit(pid, get_pid):
+    """Wait up to five seconds for ``pid`` to stop being the active provider."""
+    for _ in range(50):
+        if get_pid() != pid:
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def provider_library(base_library, spec):
     return Path(base_library).with_name(spec.library_name)
 
@@ -926,8 +946,7 @@ def stage_provider_library(spec, library):
         raise RuntimeError(f"Unexpected sandbox container directory: {container_lib_dir}")
     target_dir = target.parent
     if target_dir.exists() or target_dir.is_symlink():
-        dir_info = target_dir.lstat()
-        if not stat.S_ISDIR(dir_info.st_mode) or dir_info.st_uid != os.getuid() or dir_info.st_mode & 0o022:
+        if not is_private_to_user(target_dir.lstat(), stat.S_ISDIR):
             raise RuntimeError(f"Untrusted container library directory: {target_dir}")
     else:
         target_dir.mkdir(mode=0o700)
@@ -937,9 +956,7 @@ def stage_provider_library(spec, library):
     if target.exists() and not target.is_symlink():
         t_info = target.lstat()
         if (
-            stat.S_ISREG(t_info.st_mode)
-            and t_info.st_uid == os.getuid()
-            and not (t_info.st_mode & 0o022)
+            is_private_to_user(t_info, stat.S_ISREG)
             and t_info.st_size == len(source_bytes)
             and target.read_bytes() == source_bytes
         ):
@@ -987,11 +1004,9 @@ def stop_managed_provider(library, get_pid, extra_libraries=()):
         os.kill(int(pid), 15)
     except ProcessLookupError:
         return True
-    for _ in range(50):
-        if get_pid() != pid:
-            return True
-        time.sleep(0.1)
-    raise RuntimeError("The old UI provider is still running")
+    if not wait_for_provider_exit(pid, get_pid):
+        raise RuntimeError("The old UI provider is still running")
+    return True
 
 
 def stop_all_providers(library):
@@ -1002,29 +1017,90 @@ def stop_all_providers(library):
         if stop_managed_provider(provider_library(library, spec), provider_pid_getter(spec), extra_libraries=extras):
             stopped.append(spec.name)
             if spec.restart_on_stop:
-                subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle],
-                               check=False, timeout=15)
+                open_provider(spec, check=False)
     return stopped
+
+
+def launch_provider(spec):
+    """Start an on-demand provider and return its PID."""
+    get_pid = provider_pid_getter(spec)
+    open_provider(spec, check=True)
+    for _ in range(50):
+        pid = get_pid()
+        if pid:
+            return pid
+        time.sleep(0.1)
+    raise RuntimeError(f"The native {spec.name} UI provider did not start")
+
+
+def provider_call_expression(library, symbol, *, load, allow_unverified):
+    """Build the LLDB expression that calls ``symbol`` from ``library`` in a provider.
+
+    It evaluates to the symbol's return code, CALL_NOT_LOADED or CALL_NO_SYMBOL.
+    """
+    # Encode the filesystem bytes, including spaces and quotes, as a C literal.
+    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(library)) + '"'
+    # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
+    # with explicit LLDB call-result casts avoid compiling @import Darwin against
+    # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
+    expr = f'void *h = (void *)dlopen({path}, 0x12); bool resident = h != 0; '
+    if load:
+        expr += f'if (!h) h = (void *)dlopen({path}, 0x6); '
+        if allow_unverified:
+            expr += (
+                'void (*allow_fn)(int) = h ? (void(*)(int))(void *)dlsym(h, "mi_set_allow_unverified_build") : 0; '
+                'if (allow_fn) allow_fn(1); '
+            )
+    return expr + (
+        f'int (*fn)(void) = h ? (int(*)(void))(void *)dlsym(h, "{symbol}") : 0; '
+        f'int rc = !h ? {CALL_NOT_LOADED} : (fn ? fn() : {CALL_NO_SYMBOL}); '
+        'if (resident) (int)dlclose(h); (int)rc')
+
+
+def lldb_failure_detail(result):
+    """The most useful text LLDB left behind after a failed expression."""
+    detail = result.stderr.strip()
+    if detail:
+        return detail
+    errors = [line.strip() for line in result.stdout.splitlines() if "error:" in line]
+    if errors:
+        return "; ".join(errors)
+    output = result.stdout.strip()
+    return output.splitlines()[-1] if output else ""
+
+
+def call_in_provider(spec, pid, lldb, symbol, expression, *, module_cache):
+    """Attach to the provider, evaluate ``expression`` and return its integer result."""
+    available_provider_pid(pid, provider_pid_getter(spec))
+    try:
+        result = subprocess.run(
+            [lldb, "--no-lldbinit", "--batch", "--attach-pid", pid,
+             "-O", f"settings set symbols.clang-modules-cache-path {module_cache}",
+             "-o", f"expr -a true -t {PROVIDER_EXPR_TIMEOUT_US} -l objc++ -- " + expression,
+             "-o", "process detach"], capture_output=True, text=True,
+            timeout=PROVIDER_LLDB_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise TaintedProviderError(
+            f"LLDB did not finish {symbol} in the {spec.name} UI provider within "
+            f"{PROVIDER_LLDB_TIMEOUT} s") from error
+    match = re.search(r"^\(int\) \$\d+ = (-?\d+)$", result.stdout, re.MULTILINE)
+    if result.returncode or not match:
+        raise RuntimeError(
+            f"Could not verify {symbol} in the {spec.name} UI provider: {lldb_failure_detail(result)}")
+    return int(match.group(1))
 
 
 def prepare_provider(spec, library, lldb, *, launch):
     """Install an optional native layout and verify its witness hook."""
-    name, bundle, get_pid = spec.name, spec.bundle, provider_pid_getter(spec)
+    name = spec.name
     if not library.is_file():
         return None
     require_supported_build()
     require_trusted_library(library)
-    pid = get_pid()
+    pid = provider_pid_getter(spec)()
     if pid is None and launch:
-        subprocess.run(["/usr/bin/open", "-gj", "-b", bundle],
-                       check=True, timeout=15)
-        for _ in range(50):
-            pid = get_pid()
-            if pid:
-                break
-            time.sleep(0.1)
-        if pid is None:
-            raise RuntimeError(f"The native {name} UI provider did not start")
+        pid = launch_provider(spec)
     if pid is None:
         return None
     if not lldb:
@@ -1032,52 +1108,17 @@ def prepare_provider(spec, library, lldb, *, launch):
 
     load_library = stage_provider_library(spec, library)
     allow_unverified = allow_unverified_build()
-    # Encode the filesystem bytes, including spaces and quotes, as a C literal.
-    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(load_library)) + '"'
-    # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
-    # with explicit LLDB call-result casts avoid compiling @import Darwin against
-    # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
     with tempfile.TemporaryDirectory(prefix=f"macisland-{name}-") as scratch:
-        def invoke(symbol, load):
-            available_provider_pid(pid, get_pid)
-            expr = f'void *h = (void *)dlopen({path}, 0x12); bool resident = h != 0; '
-            if load:
-                expr += f'if (!h) h = (void *)dlopen({path}, 0x6); '
-                if allow_unverified:
-                    expr += (
-                        'void (*allow_fn)(int) = h ? (void(*)(int))(void *)dlsym(h, "mi_set_allow_unverified_build") : 0; '
-                        'if (allow_fn) allow_fn(1); '
-                    )
-            expr += (f'int (*fn)(void) = h ? (int(*)(void))(void *)dlsym(h, "{symbol}") : 0; '
-                     'int rc = !h ? -101 : (fn ? fn() : -100); if (resident) (int)dlclose(h); (int)rc')
-            try:
-                result = subprocess.run(
-                    [lldb, "--no-lldbinit", "--batch", "--attach-pid", pid,
-                     "-O", f"settings set symbols.clang-modules-cache-path {scratch}/modules",
-                     "-o", f"expr -a true -t {PROVIDER_EXPR_TIMEOUT_US} -l objc++ -- " + expr,
-                     "-o", "process detach"], capture_output=True, text=True,
-                    timeout=PROVIDER_LLDB_TIMEOUT,
-                )
-            except subprocess.TimeoutExpired as error:
-                raise TaintedProviderError(
-                    f"LLDB did not finish {symbol} in the {name} UI provider within "
-                    f"{PROVIDER_LLDB_TIMEOUT} s") from error
-            match = re.search(r"^\(int\) \$\d+ = (-?\d+)$", result.stdout, re.MULTILINE)
-            if result.returncode or not match:
-                err_text = result.stderr.strip()
-                if not err_text:
-                    err_lines = [line.strip() for line in result.stdout.splitlines() if "error:" in line]
-                    err_text = "; ".join(err_lines) if err_lines else (
-                        result.stdout.strip().splitlines()[-1] if result.stdout.strip() else ""
-                    )
-                raise RuntimeError(f"Could not verify {symbol} in the {name} UI provider: {err_text}")
-            return int(match.group(1))
+        def invoke(symbol, *, load):
+            expression = provider_call_expression(
+                load_library, symbol, load=load, allow_unverified=allow_unverified)
+            return call_in_provider(spec, pid, lldb, symbol, expression, module_cache=f"{scratch}/modules")
 
         enable_symbol = f"mi_{name}_enable"
-        rc = invoke(enable_symbol, True)
-        if rc == -101:
+        rc = invoke(enable_symbol, load=True)
+        if rc == CALL_NOT_LOADED:
             raise RuntimeError(f"Could not load {library.name} into the {name} UI provider")
-        if rc == -100:
+        if rc == CALL_NO_SYMBOL:
             raise RuntimeError(
                 f"Symbol {enable_symbol} is missing in the {name} UI provider "
                 "(an older library may still be mapped)")
@@ -1088,7 +1129,7 @@ def prepare_provider(spec, library, lldb, *, launch):
         state = 0
         for delay in PROVIDER_READY_DELAYS:
             time.sleep(delay)
-            state = invoke(f"mi_{name}_status", False)
+            state = invoke(f"mi_{name}_status", load=False)
             if state == 1:
                 print(f"Verified native {name} layout in PID {pid}", flush=True)
                 return pid
@@ -1111,12 +1152,9 @@ def restart_tainted_provider(spec, pid):
         os.kill(int(pid), signal.SIGKILL)
     except ProcessLookupError:
         return False
-    for _ in range(50):
-        if get_pid() != pid:
-            break
-        time.sleep(0.1)
+    wait_for_provider_exit(pid, get_pid)
     if spec.restart_on_stop:
-        subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle], check=False, timeout=15)
+        open_provider(spec, check=False)
     return True
 
 
@@ -1183,10 +1221,20 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
     return new_pid
 
 
+def recent_attempts(state, name, now):
+    return [t for t in state.get(f"{name}_attempts", [])
+            if isinstance(t, (int, float)) and 0 <= now - t < REAPPLY_WINDOW]
+
+
+def paused_components(state, now):
+    return [name for name in MANAGED_COMPONENTS
+            if state.get(f"{name}_paused") and len(recent_attempts(state, name, now)) >= REAPPLY_LIMIT]
+
+
 def prune_expired_attempts(state, name, now=None):
     now = time.time() if now is None else now
     key = f"{name}_attempts"
-    recent = [t for t in state.get(key, []) if isinstance(t, (int, float)) and 0 <= now - t < REAPPLY_WINDOW]
+    recent = recent_attempts(state, name, now)
     if recent:
         state[key] = recent
     else:
@@ -1231,22 +1279,29 @@ def ensure(*, wait=False):
                 save_state(state)
 
 
-def ensure_locked(library_path, state):
+def automatic_patching_allowed(state):
+    """Check the OS build, logging each unsupported or unverified build only once."""
     build = current_build()
-    if not is_supported_build(build):
-        if not allow_unverified_build():
-            if state.get("unsupported_build") != build:
-                log(f"Unsupported OS build {build}; automatic patching paused", error=True)
-                state["unsupported_build"] = build
-            return
-        state.pop("unsupported_build", None)
-        if state.get("unverified_build") != build:
-            log(f"OS build {build} is unverified; continuing because {ALLOW_UNVERIFIED_ENV} is enabled",
-                error=True)
-            state["unverified_build"] = build
-    else:
+    if is_supported_build(build):
         state.pop("unsupported_build", None)
         state.pop("unverified_build", None)
+        return True
+    reason = unverified_build_reason()
+    if reason is None:
+        if state.get("unsupported_build") != build:
+            log(f"Unsupported OS build {build}; automatic patching paused", error=True)
+            state["unsupported_build"] = build
+        return False
+    state.pop("unsupported_build", None)
+    if state.get("unverified_build") != build:
+        log(f"OS build {build} is unverified; continuing because {reason}", error=True)
+        state["unverified_build"] = build
+    return True
+
+
+def ensure_locked(library_path, state):
+    if not automatic_patching_allowed(state):
+        return
 
     now = time.time()
     for component in MANAGED_COMPONENTS:
@@ -1279,10 +1334,7 @@ def ensure_locked(library_path, state):
         spec_lib = provider_library(library_path, spec)
         if not spec_lib.is_file():
             continue
-        try:
-            identity = process_identity(provider_pid_getter(spec)())
-        except Exception:
-            continue
+        identity = provider_identity(spec)
         # Optional providers start on demand; do not launch them here.
         if not identity or identity == state.get(spec.name) or not take_attempt(state, spec.name, now=now):
             continue
@@ -1292,34 +1344,42 @@ def ensure_locked(library_path, state):
         state[spec.name] = process_identity(pid)
 
 
+def selected_loader(globally_disabled, force_debugger):
+    return "legacy" if globally_disabled and not force_debugger else "debugger"
+
+
+def instance_report(state, name, identity):
+    return {
+        "identity": identity,
+        "matches_last_recorded": bool(identity) and identity == state.get(name),
+    }
+
+
+def print_instance(label, info):
+    print(f"{label}: {info['identity'] or 'not running'}; "
+          f"matches last recorded instance: {info['matches_last_recorded']}")
+
+
+def print_paused_components(names):
+    for name in names:
+        print(f"Automatic {name} reapplication paused after repeated attempts")
+
+
 def print_status(force_debugger):
     state = load_state()
     now = time.time()
     build = current_build()
     globally_disabled = amfi_globally_disabled()
-    if is_supported_build(build):
-        build_status = "supported"
-    else:
-        build_status = format_unverified_status()
+    build_status = "supported" if is_supported_build(build) else format_unverified_status()
     print(f"OS build: {build} ({build_status})")
     print(f"AMFI-disable boot flag active: {globally_disabled}")
-    print(f"Selected loader: {'legacy' if globally_disabled and not force_debugger else 'debugger'}")
+    print(f"Selected loader: {selected_loader(globally_disabled, force_debugger)}")
     print(f"Debugger: {find_lldb(required=False) or 'not found'}")
-    menubar = process_identity(menu_bar_agent_pid())
-    print(f"MenuBarAgent: {menubar or 'not running'}; matches last recorded instance: "
-          f"{bool(menubar) and menubar == state.get('menubar')}")
+    print_instance("MenuBarAgent", instance_report(state, "menubar", process_identity(menu_bar_agent_pid())))
     for spec in PROVIDERS:
-        try:
-            identity = process_identity(provider_pid_getter(spec)())
-        except Exception:
-            identity = None
-        print(f"{spec.name.capitalize()} UI provider: {identity or 'not running'}; matches last recorded instance: "
-              f"{bool(identity) and identity == state.get(spec.name)}")
-    for name in MANAGED_COMPONENTS:
-        recent = [t for t in state.get(f"{name}_attempts", [])
-                  if isinstance(t, (int, float)) and 0 <= now - t < REAPPLY_WINDOW]
-        if state.get(f"{name}_paused") and len(recent) >= REAPPLY_LIMIT:
-            print(f"Automatic {name} reapplication paused after repeated attempts")
+        print_instance(f"{spec.name.capitalize()} UI provider",
+                       instance_report(state, spec.name, provider_identity(spec)))
+    print_paused_components(paused_components(state, now))
 
 
 def parse_connected_provider(line):
@@ -1328,6 +1388,35 @@ def parse_connected_provider(line):
         if token in line:
             return name
     return None
+
+
+def open_provider_log_stream():
+    try:
+        return subprocess.Popen(
+            ["/usr/bin/log", "stream", "--style", "compact", "--predicate", WATCH_LOG_PREDICATE],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        )
+    except OSError:
+        return None
+
+
+def burst_mentions_provider(stdout, first_line, debounce):
+    """Drain lines arriving within ``debounce`` so one burst causes one check."""
+    matched = parse_connected_provider(first_line) is not None
+    deadline = time.monotonic() + debounce
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        ready, _, _ = select.select([stdout], [], [], remaining)
+        if not ready:
+            break
+        line = stdout.readline()
+        if not line:
+            break
+        if parse_connected_provider(line) is not None:
+            matched = True
+    return matched
 
 
 def watch(*, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE, max_cycles=None):
@@ -1344,19 +1433,10 @@ def watch(*, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE,
         except ValueError:
             pass
 
-    def start_stream():
-        try:
-            return subprocess.Popen(
-                ["/usr/bin/log", "stream", "--style", "compact", "--predicate", WATCH_LOG_PREDICATE],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
-            )
-        except OSError:
-            return None
-
     stream = None
     try:
         ensure(wait=True)
-        stream = start_stream()
+        stream = open_provider_log_stream()
         cycles = 0
         while not stop_requested and (max_cycles is None or cycles < max_cycles):
             cycles += 1
@@ -1364,7 +1444,7 @@ def watch(*, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE,
                 time.sleep(fallback_interval)
                 ensure()
                 if not stop_requested:
-                    stream = start_stream()
+                    stream = open_provider_log_stream()
                 continue
             ready, _, _ = select.select([stream.stdout], [], [], fallback_interval)
             if stop_requested:
@@ -1383,23 +1463,9 @@ def watch(*, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE,
                 time.sleep(min(1.0, fallback_interval))
                 ensure()
                 if not stop_requested:
-                    stream = start_stream()
+                    stream = open_provider_log_stream()
                 continue
-            matched = parse_connected_provider(line) is not None
-            deadline = time.monotonic() + debounce
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                more, _, _ = select.select([stream.stdout], [], [], remaining)
-                if not more:
-                    break
-                extra = stream.stdout.readline()
-                if not extra:
-                    break
-                if parse_connected_provider(extra) is not None:
-                    matched = True
-            if matched:
+            if burst_mentions_provider(stream.stdout, line, debounce):
                 ensure()
     finally:
         if stream is not None:
@@ -1473,6 +1539,28 @@ def _audit_classify_role(record):
     return "expanded_platter"
 
 
+def _usable_wing(width, obstruction_width, side_margin):
+    """Content width left beside the notch, or None when it cannot be computed."""
+    if width is None or obstruction_width is None or width < obstruction_width:
+        return None
+    return round((width - obstruction_width) / 2.0 - side_margin - DEFAULT_NOTCH_CLEARANCE, 2)
+
+
+def _activity_usable_wing(metrics):
+    if not isinstance(metrics, dict):
+        return None
+    max_w = _audit_float(metrics.get("expandedMaxWidth"))
+    scale = _audit_float(metrics.get("expandedScale")) or 1.0
+    obs_w = _audit_float((metrics.get("obstructionSize") or {}).get("w"))
+    if max_w is None or obs_w is None or max_w < obs_w:
+        return None
+    return round(((max_w - obs_w) / 2.0 - 20.0) * scale, 2)
+
+
+def _is_starved(wing):
+    return wing is not None and wing < TARGET_EXPANDED_WING_CONTENT
+
+
 def _analyze_audit_record(record):
     notch = record.get("notch") or {}
     native = record.get("native") or {}
@@ -1508,27 +1596,17 @@ def _analyze_audit_record(record):
     extends_below = bool(policy.get("extendsBelow"))
     intersects = bool(policy.get("intersects"))
 
-    usable_wing = None
-    if proposal_w is not None and obs_w is not None and proposal_w >= obs_w:
-        usable_wing = round((proposal_w - obs_w) / 2.0 - max(lead, trail) - DEFAULT_NOTCH_CLEARANCE, 2)
-
-    min_usable_wing = None
-    if min_w is not None and obs_w is not None and min_w >= obs_w:
-        min_usable_wing = round((min_w - obs_w) / 2.0 - max(lead, trail) - DEFAULT_NOTCH_CLEARANCE, 2)
-
-    p_act = patched.get("activityMetrics")
-    activity_usable_wing = None
-    if isinstance(p_act, dict):
-        act_max_w = _audit_float(p_act.get("expandedMaxWidth"))
-        act_scale = _audit_float(p_act.get("expandedScale")) or 1.0
-        act_obs = p_act.get("obstructionSize") or {}
-        act_obs_w = _audit_float(act_obs.get("w"))
-        if act_max_w is not None and act_obs_w is not None and act_max_w >= act_obs_w:
-            activity_usable_wing = round(((act_max_w - act_obs_w) / 2.0 - 20.0) * act_scale, 2)
+    side_margin = max(lead, trail)
+    usable_wing = _usable_wing(proposal_w, obs_w, side_margin)
+    min_usable_wing = _usable_wing(min_w, obs_w, side_margin)
+    activity_usable_wing = _activity_usable_wing(patched.get("activityMetrics"))
 
     flags = []
     family = record.get("family")
     mode = record.get("layoutMode")
+    # An element's expanded platter still sitting beside the notch, not below it.
+    notched_platter = family == "elementView" and role == "expanded_platter" and short_h == 0
+    expanded_platter = notched_platter and (mode == "expanded" or extends_below)
     if role == "minimal_detached" and has_no_obstruction and patched.get("applied"):
         flags.append("DETACHED_NO_OBSTRUCTION_PATCHED")
     if role in ("compact_leading", "compact_trailing") and native.get("obstructionSpace") is None and intersects:
@@ -1537,48 +1615,20 @@ def _analyze_audit_record(record):
         flags.append("DROPPED_BELOW_NOTCH")
     if intersects and extends_below and short_h == 0 and notch_h is not None and top < notch_h:
         flags.append("TOP_MARGIN_COLLISION")
-    if (
-        family == "elementView"
-        and role == "expanded_platter"
-        and (mode == "expanded" or extends_below)
-        and short_h == 0
-        and activity_usable_wing is not None
-        and activity_usable_wing < TARGET_EXPANDED_WING_CONTENT
-    ):
+    if expanded_platter and _is_starved(activity_usable_wing):
         flags.append("ACTIVITY_METRICS_STARVED")
-    if (
-        is_airdrop
-        and family == "elementView"
-        and role == "expanded_platter"
-        and (mode == "expanded" or extends_below)
-        and short_h == 0
-    ):
-        airdrop_floor = max(AIRDROP_CARD_WIDTH, (notch_w or 0.0) + AIRDROP_SHOULDER_SPAN)
-        if min_w is not None and min_w > airdrop_floor + 16.0:
-            flags.append("AIRDROP_DEAD_WINGS")
-        if notch_h is not None and (pub_obs_h is None or pub_obs_h < notch_h + AIRDROP_OBSTRUCTION_CLEARANCE):
-            flags.append("AIRDROP_NOTCH_CLIP")
-    if (
-        not is_airdrop
-        and family == "elementView"
-        and role == "expanded_platter"
-        and (mode == "expanded" or extends_below)
-        and short_h == 0
-        and min_usable_wing is not None
-        and min_usable_wing < TARGET_EXPANDED_WING_CONTENT
-    ):
-        flags.append("MIN_WING_STARVED")
-    if (
-        not is_airdrop
-        and family == "elementView"
-        and role == "expanded_platter"
-        and mode in (None, "expanded")
-        and extends_below
-        and short_h == 0
-        and usable_wing is not None
-        and usable_wing < TARGET_EXPANDED_WING_CONTENT
-    ):
-        flags.append("VIEWPORT_WING_STARVED")
+    if is_airdrop:
+        if expanded_platter:
+            airdrop_floor = max(AIRDROP_CARD_WIDTH, (notch_w or 0.0) + AIRDROP_SHOULDER_SPAN)
+            if min_w is not None and min_w > airdrop_floor + 16.0:
+                flags.append("AIRDROP_DEAD_WINGS")
+            if notch_h is not None and (pub_obs_h is None or pub_obs_h < notch_h + AIRDROP_OBSTRUCTION_CLEARANCE):
+                flags.append("AIRDROP_NOTCH_CLIP")
+    else:
+        if expanded_platter and _is_starved(min_usable_wing):
+            flags.append("MIN_WING_STARVED")
+        if notched_platter and mode in (None, "expanded") and extends_below and _is_starved(usable_wing):
+            flags.append("VIEWPORT_WING_STARVED")
     if not flags:
         flags.append("OK")
 
@@ -1686,22 +1736,9 @@ def doctor_report(*, force_debugger=False, probe_lldb=True):
     installed_arches = installed_library_arches(arch_info.get("arch"))
     displays = detect_displays()
     menubar = process_identity(menu_bar_agent_pid())
-    providers = {}
-    for spec in PROVIDERS:
-        try:
-            identity = process_identity(provider_pid_getter(spec)())
-        except Exception:
-            identity = None
-        providers[spec.name] = {
-            "identity": identity,
-            "matches_last_recorded": bool(identity) and identity == state.get(spec.name),
-        }
-    paused = []
-    for name in MANAGED_COMPONENTS:
-        recent = [t for t in state.get(f"{name}_attempts", [])
-                  if isinstance(t, (int, float)) and 0 <= now - t < REAPPLY_WINDOW]
-        if state.get(f"{name}_paused") and len(recent) >= REAPPLY_LIMIT:
-            paused.append(name)
+    providers = {
+        spec.name: instance_report(state, spec.name, provider_identity(spec)) for spec in PROVIDERS
+    }
     scene_audit = summarize_scene_audit()
     return {
         "os_build": build,
@@ -1714,19 +1751,24 @@ def doctor_report(*, force_debugger=False, probe_lldb=True):
         },
         "sip": sip,
         "amfi_globally_disabled": globally_disabled,
-        "selected_loader": "legacy" if globally_disabled and not force_debugger else "debugger",
+        "selected_loader": selected_loader(globally_disabled, force_debugger),
         "debugger": lldb,
         "debug_access": debug_access,
         "lldb_probe": lldb_probe,
         "displays": displays,
-        "menubar": {
-            "identity": menubar,
-            "matches_last_recorded": bool(menubar) and menubar == state.get("menubar"),
-        },
+        "menubar": instance_report(state, "menubar", menubar),
         "providers": providers,
-        "paused_components": paused,
+        "paused_components": paused_components(state, now),
         "scene_audit": scene_audit,
     }
+
+
+def print_scene_audit_totals(summary):
+    print(
+        f"Scene audit: {'enabled' if summary['enabled'] else 'disabled'}; records={summary['total_records']}, "
+        f"clients={len(summary['clients_seen'])}, flagged={len(summary['flagged_scenes'])}",
+        flush=True,
+    )
 
 
 def print_doctor(*, force_debugger=False, as_json=False, probe_lldb=True):
@@ -1771,28 +1813,15 @@ def print_doctor(*, force_debugger=False, as_json=False, probe_lldb=True):
         print(
             f"Display {d['id']} ({kind}): {d['width']:g}x{d['height']:g}@{d['scale']:g}x, notch={notch}"
         )
-    mb = report["menubar"]
-    print(
-        f"MenuBarAgent: {mb['identity'] or 'not running'}; "
-        f"matches last recorded instance: {mb['matches_last_recorded']}"
-    )
+    print_instance("MenuBarAgent", report["menubar"])
     for spec in PROVIDERS:
-        info = report["providers"][spec.name]
-        print(
-            f"{spec.name.capitalize()} UI provider: {info['identity'] or 'not running'}; "
-            f"matches last recorded instance: {info['matches_last_recorded']}"
-        )
-    for name in report["paused_components"]:
-        print(f"Automatic {name} reapplication paused after repeated attempts")
+        print_instance(f"{spec.name.capitalize()} UI provider", report["providers"][spec.name])
+    print_paused_components(report["paused_components"])
     audit = report["scene_audit"]
     if not audit["enabled"] and not audit["log_exists"]:
         print("Scene audit: disabled (enable with `--audit enable` to detect unhandled clients)")
     else:
-        state_word = "enabled" if audit["enabled"] else "disabled"
-        print(
-            f"Scene audit: {state_word}; records={audit['total_records']}, "
-            f"clients={len(audit['clients_seen'])}, flagged={len(audit['flagged_scenes'])}"
-        )
+        print_scene_audit_totals(audit)
         for item in audit["flagged_scenes"]:
             client = item.get("client") or "unknown"
             role = item.get("role") or "unknown"
@@ -1850,7 +1879,101 @@ def check_install_env():
         raise SystemExit(1)
 
 
-def main():
+def run_detect_arch():
+    info = detect_executable_arch()
+    if not info.get("supported"):
+        print(
+            f"Unsupported MenuBarAgent executable slice: {info['arch']} "
+            "(expected arm64e or arm64e.x1).",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    print(info["arch"], flush=True)
+
+
+def run_audit(action, *, as_json):
+    if action == "enable":
+        print(f"Enabled scene audit: {set_scene_audit_enabled(True)}", flush=True)
+    elif action == "disable":
+        print(f"Disabled scene audit: {set_scene_audit_enabled(False)}", flush=True)
+    elif action == "clear":
+        print(f"Cleared scene audit log: {clear_scene_audit()}", flush=True)
+    else:
+        summary = summarize_scene_audit()
+        if as_json:
+            print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
+            return
+        print_scene_audit_totals(summary)
+        for item in summary["flagged_scenes"]:
+            flags = ", ".join(item.get("flags") or [])
+            print(f"  Flagged: {item.get('client') or 'unknown'} [{item.get('role')}] -> {flags}", flush=True)
+
+
+def run_check_build():
+    build = current_build()
+    if is_supported_build(build):
+        return
+    reason = unverified_build_reason()
+    if reason:
+        print(
+            f"Warning: OS build {build} is unverified; continuing because {reason}.",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"Supported builds: {', '.join(SUPPORTED_BUILDS)} (current: {build}). "
+        f"Set {ALLOW_UNVERIFIED_ENV}=1 or pass --allow-unverified to try an unverified build.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
+
+
+def run_stop_providers(library_path, state, *, as_json):
+    stopped = stop_all_providers(library_path)
+    for spec in PROVIDERS:
+        state.pop(spec.name, None)
+    if as_json:
+        print(json.dumps({"stopped": stopped}), flush=True)
+        return
+    for spec in PROVIDERS:
+        if spec.stop_notice and spec.name in stopped:
+            print(spec.stop_notice, flush=True)
+
+
+def run_providers_only(library_path, state):
+    lldb = find_lldb()
+    for spec in PROVIDERS:
+        # Music is the primary provider here: report its failure.
+        prepare = prepare_provider if spec.name == "music" else prepare_spec_safely
+        pid = prepare(spec, provider_library(library_path, spec), lldb, launch=spec.launch_on_install)
+        state[spec.name] = process_identity(pid)
+
+
+def run_full_load(state, *, force_debugger):
+    inject(state, force_debugger=force_debugger)
+    for name in MANAGED_COMPONENTS:
+        state.pop(f"{name}_attempts", None)
+        state.pop(f"{name}_paused", None)
+
+
+def run_locked(args):
+    """Run the commands that change services, holding loader.lock throughout."""
+    library_path = Path(LIBRARY)
+    with (library_path.parent / "loader.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load_state()
+        try:
+            if args.stop_music:
+                run_stop_providers(library_path, state, as_json=args.json)
+            elif args.music_only:
+                run_providers_only(library_path, state)
+            else:
+                run_full_load(state, force_debugger=args.debugger)
+        finally:
+            save_state(state)
+
+
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--status", action="store_true")
@@ -1880,110 +2003,31 @@ def main():
                         help="Force the process-scoped debugger loader")
     parser.add_argument("--json", action="store_true",
                         help="Emit machine-readable JSON output where supported")
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
     if args.emit_builds_header:
         sys.stdout.write(format_supported_builds_header())
-        return
-    if args.detect_arch:
-        info = detect_executable_arch()
-        if not info.get("supported"):
-            print(
-                f"Unsupported MenuBarAgent executable slice: {info['arch']} "
-                "(expected arm64e or arm64e.x1).",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-        print(info["arch"], flush=True)
-        return
-    if args.audit:
-        if args.audit == "enable":
-            flag = set_scene_audit_enabled(True)
-            print(f"Enabled scene audit: {flag}", flush=True)
-        elif args.audit == "disable":
-            flag = set_scene_audit_enabled(False)
-            print(f"Disabled scene audit: {flag}", flush=True)
-        elif args.audit == "clear":
-            cleared = clear_scene_audit()
-            print(f"Cleared scene audit log: {cleared}", flush=True)
-        else:
-            summary = summarize_scene_audit()
-            if args.json:
-                print(json.dumps(summary, indent=2, sort_keys=True), flush=True)
-            else:
-                state_word = "enabled" if summary["enabled"] else "disabled"
-                print(
-                    f"Scene audit: {state_word}; records={summary['total_records']}, "
-                    f"clients={len(summary['clients_seen'])}, flagged={len(summary['flagged_scenes'])}",
-                    flush=True,
-                )
-                for item in summary["flagged_scenes"]:
-                    flags = ", ".join(item.get("flags") or [])
-                    print(f"  Flagged: {item.get('client') or 'unknown'} [{item.get('role')}] -> {flags}", flush=True)
-        return
-    if args.check_build:
-        build = current_build()
-        if is_supported_build(build):
-            return
-        reason = unverified_build_reason()
-        if reason:
-            print(
-                f"Warning: OS build {build} is unverified; continuing because {reason}.",
-                file=sys.stderr,
-            )
-            return
-        print(
-            f"Supported builds: {', '.join(SUPPORTED_BUILDS)} (current: {build}). "
-            f"Set {ALLOW_UNVERIFIED_ENV}=1 or pass --allow-unverified to try an unverified build.",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
-    if args.check_install_env:
+    elif args.detect_arch:
+        run_detect_arch()
+    elif args.audit:
+        run_audit(args.audit, as_json=args.json)
+    elif args.check_build:
+        run_check_build()
+    elif args.check_install_env:
         check_install_env()
-        return
-    if args.doctor:
+    elif args.doctor:
         print_doctor(force_debugger=args.debugger, as_json=args.json)
-        return
-    if args.status:
+    elif args.status:
         print_status(args.debugger)
-        return
-    if args.watch:
+    elif args.watch:
         watch()
-        return
-    if args.ensure:
+    elif args.ensure:
         ensure(wait=args.wait)
-        return
-    library_path = Path(LIBRARY)
-    with (library_path.parent / "loader.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        state = load_state()
-        try:
-            if args.stop_music:
-                library = library_path.with_name("notch-music.dylib")
-                stopped = stop_all_providers(library)
-                for spec in PROVIDERS:
-                    state.pop(spec.name, None)
-                if args.json:
-                    print(json.dumps({"stopped": stopped}), flush=True)
-                else:
-                    for spec in PROVIDERS:
-                        if spec.stop_notice and spec.name in stopped:
-                            print(spec.stop_notice, flush=True)
-            elif args.music_only:
-                lldb = find_lldb()
-                for spec in PROVIDERS:
-                    spec_lib = provider_library(library_path, spec)
-                    # Music is the primary provider here: report its failure.
-                    launch = spec.launch_on_install
-                    pid = (prepare_provider(spec, spec_lib, lldb, launch=launch) if spec.name == "music"
-                           else prepare_spec_safely(spec, spec_lib, lldb, launch=launch))
-                    state[spec.name] = process_identity(pid)
-            else:
-                inject(state, force_debugger=args.debugger)
-                for name in MANAGED_COMPONENTS:
-                    state.pop(f"{name}_attempts", None)
-                    state.pop(f"{name}_paused", None)
-        finally:
-            save_state(state)
+    else:
+        run_locked(args)
 
 
 if __name__ == "__main__":
@@ -2631,7 +2675,6 @@ typedef struct {
     NSUInteger obstructionFamily;
     NSSize viewport;
     MacIslandNotchAvoidance policy;
-    CGFloat shortHeight;
     BOOL applies;
     NSData *patchedMargins;
     NSValue *patchedMin;
@@ -3093,7 +3136,8 @@ void MacIslandEmitSceneAudit(NSString *auditPath, id settings, MacIslandSceneIns
                 @"top": MacIslandAuditNumber(snap.policy.top),
                 @"leading": MacIslandAuditNumber(snap.policy.leading),
                 @"trailing": MacIslandAuditNumber(snap.policy.trailing),
-                @"shortHeight": MacIslandAuditNumber(snap.shortHeight),
+                // Content is never dropped below the notch now; the key stays for log readers.
+                @"shortHeight": @0,
             },
             @"patched": @{
                 @"applied": @(snap.applies),
@@ -3853,18 +3897,7 @@ static void collectObstructionSnapshots(id settings, MacIslandSceneInsets *state
     }
 }
 
-static MacIslandFamilyAuditSnapshot applyFamilyLayout(
-    id settings,
-    MacIslandSceneInsets *state,
-    NSUInteger family,
-    BOOL physicalDisplay,
-    BOOL airDropScene,
-    BOOL screenRecordingScene,
-    NSArray<NSScreen *> *candidates,
-    const NSRect rects[2],
-    const BOOL detached[2],
-    MacIslandActivityMetricsSummary activitySummary) {
-    MacIslandNativeLayout *native = state.layouts[family];
+static void captureMissingNativeLayout(id settings, NSUInteger family, MacIslandNativeLayout *native) {
     if (!native.margins) {
         id value = MacIslandExistingObjectSetting(settings, familySetting(family, @"LayoutMargins"));
         if ([value isKindOfClass:NSData.class]) native.margins = value;
@@ -3877,6 +3910,143 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
         id value = MacIslandExistingObjectSetting(settings, familySetting(family, @"MaximumSize"));
         if (isSizeValue(value)) native.maximum = value;
     }
+}
+
+// Compact leading/trailing wing scenes arrive with asymmetric native
+// margins before obstructionSpace is populated. Stabilize their wing
+// margins up front so opening/closing transitions never jump by 6pt.
+static void stabilizeCompactWingMargins(MacIslandNotchAvoidance *policy, NSDictionary *margins) {
+    CGFloat lead = [margins[@"leading"] doubleValue];
+    CGFloat trail = [margins[@"trailing"] doubleValue];
+    BOOL leadingWing = lead > 0 && trail == 0;
+    BOOL trailingWing = lead == 0 && trail > 0;
+    if (!leadingWing && !trailingWing) return;
+    policy->intersects = NO;
+    policy->extendsBelow = NO;
+    policy->top = 0;
+    policy->leading = leadingWing ? MacIslandNotchFlare + 6 : 6;
+    policy->trailing = trailingWing ? MacIslandNotchFlare + 6 : 6;
+}
+
+typedef struct {
+    NSSize minimum;
+    NSSize maximum;
+} MacIslandSizeBounds;
+
+static CGFloat expandedWidthCeiling(MacIslandNotchAvoidance policy, MacIslandActivityMetricsSummary activity) {
+    CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
+    if (!activity.present) return ceiling;
+    return MIN(MAX(ceiling, activity.patchedExpandedMaxW), policy.centeredDisplayWidth);
+}
+
+// Reserve `width` where the display allows it, and let the scene grow to `ceiling`.
+// A non-finite native maximum already means "unbounded" and stays that way.
+static void widenBounds(MacIslandSizeBounds *bounds, CGFloat width, CGFloat ceiling) {
+    bounds->minimum.width = MAX(bounds->minimum.width, width);
+    if (isfinite(bounds->maximum.width))
+        bounds->maximum.width = MAX(bounds->maximum.width, MAX(bounds->minimum.width, ceiling));
+}
+
+static void raiseExpandedHeight(MacIslandSizeBounds *bounds, CGFloat height, MacIslandActivityMetricsSummary activity) {
+    if (activity.present) height = MAX(height, activity.patchedExpandedMinH);
+    bounds->minimum.height = MAX(bounds->minimum.height, height);
+    if (isfinite(bounds->maximum.height)) {
+        CGFloat maximum = activity.present ? MAX(bounds->minimum.height, activity.patchedExpandedMaxH)
+                                           : bounds->minimum.height;
+        bounds->maximum.height = MAX(bounds->maximum.height, maximum);
+    }
+}
+
+// Size bounds for a scene on the notched display. extraX and extraY are how far
+// the patched margins grew beyond the native ones.
+static MacIslandSizeBounds notchedSizeBounds(
+    id settings,
+    MacIslandSizeBounds native,
+    NSUInteger family,
+    BOOL airDropScene,
+    BOOL screenRecordingScene,
+    MacIslandNotchAvoidance policy,
+    CGFloat obstructionHeight,
+    CGFloat extraX,
+    CGFloat extraY,
+    MacIslandActivityMetricsSummary activity) {
+    MacIslandSizeBounds bounds = native;
+    CGFloat ceiling = expandedWidthCeiling(policy, activity);
+    BOOL expandedElement = policy.extendsBelow && family == 0;
+    // AirDrop and Screen Recording come before the generic activity branch:
+    // their Live Activity scenes also carry an ActivityMetricsRequest.
+    if (expandedElement && airDropScene) {
+        // AirDropUI's ObstructionClearingWidthLayout sizes vertical incoming share
+        // and failure cards to 274pt (224pt content + 25pt horizontal margins), so
+        // forcing the generic 384pt wing-activity floor leaves 55pt of empty black
+        // platter per side. Keep a snug 274pt floor (with >=27pt shoulders outside
+        // the notch) while preserving the 569pt ceiling for horizontal progress views.
+        CGFloat width = MAX(MacIslandAirDropCardWidth, policy.notchWidth + MacIslandAirDropShoulderSpan);
+        bounds.minimum.width += extraX;
+        bounds.maximum.width += extraX;
+        widenBounds(&bounds, MIN(width, policy.centeredDisplayWidth), ceiling);
+        raiseExpandedHeight(&bounds, obstructionHeight + MacIslandAirDropObstructionClearance + 8.0, activity);
+        return bounds;
+    }
+    if (expandedElement && screenRecordingScene) {
+        // screencaptureui frames IntegratedContentView from minimumSize directly
+        // (max(min.width, 260) x max(min.height, 60)) and sizes its StopButton as a
+        // square expandedHeight() x expandedHeight(). Reserve 100pt per wing beside
+        // the notch and keep native expanded height (no extraY) so controls fit cleanly.
+        CGFloat width = policy.notchWidth + MacIslandScreenRecordingWingSpan;
+        widenBounds(&bounds, MIN(width, policy.centeredDisplayWidth), ceiling);
+        raiseExpandedHeight(&bounds, obstructionHeight + 8.0, activity);
+        return bounds;
+    }
+    if (expandedElement && activity.present) {
+        // ActivityKit / WidgetRenderer_Activities scenes render Jindo wings from
+        // y=0 around SystemApertureMetricsRequest.obstructionSize rather than
+        // below elementViewLayoutMargins.top. Match the rewritten Jindo width
+        // and height bounds directly without inflating minimum height by extraY.
+        CGFloat width = MAX(policy.notchWidth + 164, activity.patchedExpandedMinW);
+        widenBounds(&bounds, MIN(width, policy.centeredDisplayWidth), ceiling);
+        raiseExpandedHeight(&bounds, obstructionHeight + 8.0, activity);
+        return bounds;
+    }
+
+    bounds.minimum.width += extraX;
+    bounds.minimum.height = MAX(bounds.minimum.height + extraY, 0);
+    // Hosted system banners (volume, brightness, AirPods) keep their own
+    // native minimum width while receiving the lifted CenterHUD ceiling.
+    CGFloat bannerWidth = policy.extendsBelow && family == 1 && isControlCenterScene(settings)
+        ? controlCenterBatteryBannerTargetWidth(native.minimum, policy) : 0;
+    if (expandedElement) {
+        // Element activities place wing or body content around the cutout.
+        // Reserve at least 57pt per wing outside the 12pt shoulder margin
+        // and 12pt camera clearance (384pt on a 220pt notch for 52pt artwork
+        // or icons), while aligning the ceiling with MenuBarAgent's overridden
+        // HostedSceneMetricsMaximumContentWidth (569pt on a 220pt notch) so
+        // wider providers such as ClockAngel (522pt) and NowPlaying (~390pt)
+        // negotiate freely without CenterHUD outer-platter clipping.
+        widenBounds(&bounds, MIN(policy.notchWidth + 164, policy.centeredDisplayWidth), ceiling);
+    } else if (bannerWidth > 0) {
+        widenBounds(&bounds, bannerWidth, MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth));
+    } else if (isfinite(bounds.maximum.width)) {
+        bounds.maximum.width = MAX(bounds.maximum.width + extraX, bounds.minimum.width);
+    }
+    if (isfinite(bounds.maximum.height))
+        bounds.maximum.height = MAX(bounds.maximum.height, bounds.minimum.height);
+    return bounds;
+}
+
+static MacIslandFamilyAuditSnapshot applyFamilyLayout(
+    id settings,
+    MacIslandSceneInsets *state,
+    NSUInteger family,
+    BOOL physicalDisplay,
+    BOOL airDropScene,
+    BOOL screenRecordingScene,
+    NSArray<NSScreen *> *candidates,
+    const NSRect rects[2],
+    const BOOL detached[2],
+    MacIslandActivityMetricsSummary activitySummary) {
+    MacIslandNativeLayout *native = state.layouts[family];
+    captureMissingNativeLayout(settings, family, native);
     // Optional geometry may be absent on early or legacy scene settings.
     // Native size constraints still describe whether the root can extend
     // below the cutout. Use that shared capability until its viewport arrives.
@@ -3895,29 +4065,11 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
     MacIslandNotchAvoidance policy = (!isDetached && obstruction.rect && physicalDisplay) ?
         notchAvoidance(rect, layoutViewport, candidates) : (MacIslandNotchAvoidance){0};
     NSDictionary *before = MacIslandDecodedMargins(native.margins);
-    // Compact leading/trailing wing scenes arrive with asymmetric native
-    // margins before obstructionSpace is populated. Stabilize their wing
-    // margins up front so opening/closing transitions never jump by 6pt.
     if (policy.physical && !obstruction.space &&
         (state.frame.size.width <= 0 || state.frame.size.height <= 0) &&
         layoutViewport.height <= policy.notchHeight + 4 && before) {
-        CGFloat lead = [before[@"leading"] doubleValue];
-        CGFloat trail = [before[@"trailing"] doubleValue];
-        if (lead > 0 && trail == 0) {
-            policy.intersects = NO;
-            policy.extendsBelow = NO;
-            policy.top = 0;
-            policy.leading = MacIslandNotchFlare + 6;
-            policy.trailing = 6;
-        } else if (lead == 0 && trail > 0) {
-            policy.intersects = NO;
-            policy.extendsBelow = NO;
-            policy.top = 0;
-            policy.leading = 6;
-            policy.trailing = MacIslandNotchFlare + 6;
-        }
+        stabilizeCompactWingMargins(&policy, before);
     }
-    CGFloat shortHeight = 0;
     NSData *margins = safeMargins(native.margins, before, policy);
     BOOL applies = margins != native.margins;
     NSValue *minimumValue = native.minimum, *maximumValue = native.maximum;
@@ -3926,124 +4078,14 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
         CGFloat extraX = [after[@"leading"] doubleValue] - [before[@"leading"] doubleValue] +
                          [after[@"trailing"] doubleValue] - [before[@"trailing"] doubleValue];
         CGFloat extraY = [after[@"top"] doubleValue] - [before[@"top"] doubleValue];
-        NSSize minimum = native.minimum.sizeValue, maximum = native.maximum.sizeValue;
-        if (policy.extendsBelow && family == 0 && airDropScene) {
-            // AirDropUI's ObstructionClearingWidthLayout sizes vertical incoming share
-            // and failure cards to 274pt (224pt content + 25pt horizontal margins), so
-            // forcing the generic 384pt wing-activity floor leaves 55pt of empty black
-            // platter per side. Keep a snug 274pt floor (with >=27pt shoulders outside
-            // the notch) while preserving the 569pt ceiling for horizontal progress views.
-            // Evaluate before generic activitySummary.present because AirDropUI's
-            // AirDropActivityAttributes Live Activity scenes carry ActivityMetricsRequest.
-            CGFloat width = MAX(MacIslandAirDropCardWidth,
-                                policy.notchWidth + MacIslandAirDropShoulderSpan);
-            CGFloat floor = MAX(minimum.width + extraX, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-            if (activitySummary.present) {
-                ceiling = MIN(MAX(ceiling, activitySummary.patchedExpandedMaxW), policy.centeredDisplayWidth);
-            }
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width + extraX, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = rect.size.height + MacIslandAirDropObstructionClearance + 8.0;
-            if (activitySummary.present) {
-                minExpandedH = MAX(minExpandedH, activitySummary.patchedExpandedMinH);
-            }
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                CGFloat maxExpandedH = activitySummary.present
-                    ? MAX(minimum.height, activitySummary.patchedExpandedMaxH)
-                    : minimum.height;
-                maximum.height = MAX(maximum.height, maxExpandedH);
-            }
-        } else if (policy.extendsBelow && family == 0 && screenRecordingScene) {
-            // screencaptureui frames IntegratedContentView from minimumSize directly
-            // (max(min.width, 260) x max(min.height, 60)) and sizes its StopButton as a
-            // square expandedHeight() x expandedHeight(). Reserve 100pt per wing beside
-            // the notch and keep native expanded height (no extraY) so controls fit cleanly.
-            // Evaluate before generic activitySummary.present for Live Activity scenes.
-            CGFloat width = policy.notchWidth + MacIslandScreenRecordingWingSpan;
-            CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-            if (activitySummary.present) {
-                ceiling = MIN(MAX(ceiling, activitySummary.patchedExpandedMaxW), policy.centeredDisplayWidth);
-            }
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = rect.size.height + 8.0;
-            if (activitySummary.present) {
-                minExpandedH = MAX(minExpandedH, activitySummary.patchedExpandedMinH);
-            }
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                CGFloat maxExpandedH = activitySummary.present
-                    ? MAX(minimum.height, activitySummary.patchedExpandedMaxH)
-                    : minimum.height;
-                maximum.height = MAX(maximum.height, maxExpandedH);
-            }
-        } else if (policy.extendsBelow && family == 0 && activitySummary.present) {
-            // ActivityKit / WidgetRenderer_Activities scenes render Jindo wings from
-            // y=0 around SystemApertureMetricsRequest.obstructionSize rather than
-            // below elementViewLayoutMargins.top. Match the rewritten Jindo width
-            // and height bounds directly without inflating minimum height by extraY.
-            CGFloat width = MAX(policy.notchWidth + 164, activitySummary.patchedExpandedMinW);
-            CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
-            CGFloat ceiling = MIN(MAX(MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth),
-                                      activitySummary.patchedExpandedMaxW),
-                                  policy.centeredDisplayWidth);
-            minimum.width = floor;
-            if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
-            }
-            CGFloat minExpandedH = MAX(rect.size.height + 8.0, activitySummary.patchedExpandedMinH);
-            minimum.height = MAX(minimum.height, MAX(minExpandedH, shortHeight));
-            if (isfinite(maximum.height)) {
-                maximum.height = MAX(maximum.height, MAX(minimum.height, activitySummary.patchedExpandedMaxH));
-            }
-        } else {
-            minimum.width += extraX;
-            minimum.height = MAX(minimum.height + extraY, shortHeight);
-            // Hosted system banners (volume, brightness, AirPods) keep their own
-            // native minimum width while receiving the lifted CenterHUD ceiling.
-            if (policy.extendsBelow && family == 0) {
-                // Element activities place wing or body content around the cutout.
-                // Reserve at least 57pt per wing outside the 12pt shoulder margin
-                // and 12pt camera clearance (384pt on a 220pt notch for 52pt artwork
-                // or icons), while aligning the ceiling with MenuBarAgent's overridden
-                // HostedSceneMetricsMaximumContentWidth (569pt on a 220pt notch) so
-                // wider providers such as ClockAngel (522pt) and NowPlaying (~390pt)
-                // negotiate freely without CenterHUD outer-platter clipping.
-                CGFloat width = policy.notchWidth + 164;
-                CGFloat floor = MAX(minimum.width, MIN(width, policy.centeredDisplayWidth));
-                CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-                minimum.width = floor;
-                if (isfinite(maximum.width)) {
-                    maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
-                }
-            } else if (policy.extendsBelow && family == 1 && isControlCenterScene(settings)) {
-                CGFloat targetWidth = controlCenterBatteryBannerTargetWidth(native.minimum.sizeValue, policy);
-                if (targetWidth > 0) {
-                    minimum.width = MAX(minimum.width, targetWidth);
-                    CGFloat ceiling = MacIslandExpandedMaxWidth(policy.notchWidth, policy.centeredDisplayWidth);
-                    if (isfinite(maximum.width)) {
-                        maximum.width = MAX(maximum.width, MAX(minimum.width, ceiling));
-                    }
-                } else if (isfinite(maximum.width)) {
-                    maximum.width = MAX(maximum.width + extraX, minimum.width);
-                }
-            } else if (isfinite(maximum.width)) {
-                maximum.width = MAX(maximum.width + extraX, minimum.width);
-            }
-            if (isfinite(maximum.height)) {
-                maximum.height = MAX(maximum.height, minimum.height);
-            }
-        }
-        minimumValue = MacIslandLayoutPayload([NSValue valueWithSize:minimum], native.minimum);
-        maximumValue = MacIslandLayoutPayload([NSValue valueWithSize:maximum], native.maximum);
-        applies |= !NSEqualSizes(minimum, native.minimum.sizeValue) || !NSEqualSizes(maximum, native.maximum.sizeValue);
+        MacIslandSizeBounds nativeBounds = {native.minimum.sizeValue, native.maximum.sizeValue};
+        MacIslandSizeBounds bounds = notchedSizeBounds(
+            settings, nativeBounds, family, airDropScene, screenRecordingScene,
+            policy, rect.size.height, extraX, extraY, activitySummary);
+        minimumValue = MacIslandLayoutPayload([NSValue valueWithSize:bounds.minimum], native.minimum);
+        maximumValue = MacIslandLayoutPayload([NSValue valueWithSize:bounds.maximum], native.maximum);
+        applies |= !NSEqualSizes(bounds.minimum, nativeBounds.minimum) ||
+                   !NSEqualSizes(bounds.maximum, nativeBounds.maximum);
     }
     if (applies || native.applied) writeFamily(settings, family, native, margins, minimumValue, maximumValue);
     native.applied = applies;
@@ -4053,7 +4095,6 @@ static MacIslandFamilyAuditSnapshot applyFamilyLayout(
         .obstructionFamily = obstructionFamily,
         .viewport = layoutViewport,
         .policy = policy,
-        .shortHeight = shortHeight,
         .applies = applies,
         .patchedMargins = margins,
         .patchedMin = minimumValue,
@@ -7349,16 +7390,12 @@ _mi_facetime_body:
     retab
 MACISLAND_CALL_BODY_S
 
-  cat > "$SCRATCH/witness.swift" <<'MACISLAND_WITNESS_SWIFT'
-import AppKit
+  cat > "$SCRATCH/reflection.swift" <<'MACISLAND_REFLECTION_SWIFT'
 import Darwin
 import SwiftUI
 
-enum ProviderConstants {
-  // Space between a wing item (e.g. artwork / trailing accessory) and the camera housing.
-  static let notchClearance: CGFloat = 12
-  static let defaultExpandedArtworkWidth: CGFloat = 52
-}
+// Runtime reflection and witness patching shared by the macOS provider library
+// and the Mac Catalyst call library. Keep AppKit and UIKit out of this file.
 
 @_silgen_name("mi_is_supported_build") func rightBuild() -> Bool
 
@@ -7366,69 +7403,7 @@ enum ProviderConstants {
   _ address: UnsafeRawPointer, _ bytes: Int
 ) -> Bool
 
-@_silgen_name("mi_call_metadata_accessor") func callMetadataAccessor(
-  _ rawFunction: UnsafeRawPointer, _ request: UInt
-) -> UnsafeRawPointer
-
-@_silgen_name("mi_get_generic_metadata") func getGenericTypeMetadata(
-  _ request: UInt, _ arguments: UnsafeRawPointer, _ descriptor: UnsafeRawPointer
-) -> UnsafeRawPointer
-
 @_silgen_name("mi_type_layout_size") func typeLayoutSize(_ type: Any.Type) -> Int
-
-@_silgen_name("mi_is_optional_some") private func rawIsOptionalSome(
-  _ enumAddr: UnsafeRawPointer, _ wrappedMetadata: UnsafeRawPointer
-) -> Bool
-
-func isOptionalSome(_ enumAddr: UnsafeRawPointer, _ wrappedType: Any.Type) -> Bool {
-  rawIsOptionalSome(enumAddr, unsafeBitCast(wrappedType, to: UnsafeRawPointer.self))
-}
-
-func genericTypeArguments(_ type: Any.Type, count: Int) -> [Any.Type] {
-  let metadata = unsafeBitCast(type, to: UnsafeRawPointer.self)
-  return (0..<count).map { index in
-    let arg = metadata.advanced(by: 16 + index * MemoryLayout<UnsafeRawPointer>.size)
-      .load(as: UnsafeRawPointer.self)
-    return unsafeBitCast(arg, to: Any.Type.self)
-  }
-}
-
-func child(_ value: Any, _ name: String) -> Any? {
-  Mirror(reflecting: value).children.first(where: { $0.label == name })?.value
-}
-
-func valueName(_ value: Any) -> String {
-  String(reflecting: type(of: value))
-}
-
-func anyView(_ value: Any) -> AnyView? {
-  guard let v = value as? any View else { return nil }
-  return AnyView(v)
-}
-
-func stackChildren(_ value: Any) -> [Any]? {
-  guard let tree = child(value, "_tree"), let tupleView = child(tree, "content"),
-    let tuple = child(tupleView, "content")
-  else { return nil }
-  let fields = Mirror(reflecting: tuple)
-  guard fields.displayStyle == .tuple else { return nil }
-  return fields.children.map(\.value)
-}
-
-func cutoutScreen(_ size: CGSize) -> NSScreen? {
-  NSScreen.screens.first { screen in
-    guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
-      screen.safeAreaInsets.top > 0
-    else { return false }
-    return abs(right.minX - left.maxX - size.width) <= 4
-      && abs(screen.safeAreaInsets.top - size.height) <= 4
-  }
-}
-
-@_silgen_name("move_signed") func signedEntry(
-  _ source: UnsafeMutablePointer<UInt>, _ destination: UnsafeMutablePointer<UInt>,
-  _ discriminator: UInt32
-) -> UInt
 
 @_silgen_name("mi_prepare_witness_body") func prepareWitnessBody(
   _ index: UInt32, _ slot: UnsafeMutablePointer<UInt>, _ discriminator: UInt32
@@ -7444,6 +7419,15 @@ func witnessTable(_ t: any View.Type) -> UnsafeMutablePointer<UInt> {
 
 func isWritableRegion(_ p: UnsafeMutablePointer<UInt>, bytes: Int) -> Bool {
   rawIsWritableRegion(UnsafeRawPointer(p), bytes)
+}
+
+func genericTypeArguments(_ type: Any.Type, count: Int) -> [Any.Type] {
+  let metadata = unsafeBitCast(type, to: UnsafeRawPointer.self)
+  return (0..<count).map { index in
+    let arg = metadata.advanced(by: 16 + index * MemoryLayout<UnsafeRawPointer>.size)
+      .load(as: UnsafeRawPointer.self)
+    return unsafeBitCast(arg, to: Any.Type.self)
+  }
 }
 
 @_silgen_name("swift_reflectionMirror_recursiveCount") private func fieldCount(_ type: Any.Type)
@@ -7473,6 +7457,105 @@ func fieldInfo(_ type: Any.Type, _ name: String) -> (Int, Any.Type)? {
   }
   return nil
 }
+
+func resolveDynamicPath(
+  _ root: Any.Type, _ names: [String], baseOffset: Int = 0
+) -> (offset: Int, type: Any.Type)? {
+  var current = root
+  var offset = baseOffset
+  for name in names {
+    guard let (childOffset, childType) = fieldInfo(current, name) else { return nil }
+    offset += childOffset
+    current = childType
+  }
+  return (offset, current)
+}
+MACISLAND_REFLECTION_SWIFT
+
+  cat > "$SCRATCH/witness.swift" <<'MACISLAND_WITNESS_SWIFT'
+import AppKit
+import Darwin
+import SwiftUI
+
+enum ProviderConstants {
+  // Space between a wing item (e.g. artwork / trailing accessory) and the camera housing.
+  static let notchClearance: CGFloat = 12
+  static let defaultExpandedArtworkWidth: CGFloat = 52
+}
+
+@_silgen_name("mi_call_metadata_accessor") func callMetadataAccessor(
+  _ rawFunction: UnsafeRawPointer, _ request: UInt
+) -> UnsafeRawPointer
+
+@_silgen_name("mi_get_generic_metadata") func getGenericTypeMetadata(
+  _ request: UInt, _ arguments: UnsafeRawPointer, _ descriptor: UnsafeRawPointer
+) -> UnsafeRawPointer
+
+@_silgen_name("mi_is_optional_some") private func rawIsOptionalSome(
+  _ enumAddr: UnsafeRawPointer, _ wrappedMetadata: UnsafeRawPointer
+) -> Bool
+
+func isOptionalSome(_ enumAddr: UnsafeRawPointer, _ wrappedType: Any.Type) -> Bool {
+  rawIsOptionalSome(enumAddr, unsafeBitCast(wrappedType, to: UnsafeRawPointer.self))
+}
+
+func child(_ value: Any, _ name: String) -> Any? {
+  Mirror(reflecting: value).children.first(where: { $0.label == name })?.value
+}
+
+func valueName(_ value: Any) -> String {
+  String(reflecting: type(of: value))
+}
+
+func anyView(_ value: Any) -> AnyView? {
+  guard let v = value as? any View else { return nil }
+  return AnyView(v)
+}
+
+func stackChildren(_ value: Any) -> [Any]? {
+  guard let tree = child(value, "_tree"), let tupleView = child(tree, "content"),
+    let tuple = child(tupleView, "content")
+  else { return nil }
+  let fields = Mirror(reflecting: tuple)
+  guard fields.displayStyle == .tuple else { return nil }
+  return fields.children.map(\.value)
+}
+
+struct ScreenNotch {
+  let width: CGFloat
+  let height: CGFloat
+  // Widest span centered on the notch that still fits on the display.
+  let centeredDisplayWidth: CGFloat
+}
+
+func screenNotch(_ screen: NSScreen) -> ScreenNotch? {
+  guard screen.safeAreaInsets.top > 0,
+    let left = screen.auxiliaryTopLeftArea,
+    let right = screen.auxiliaryTopRightArea
+  else { return nil }
+  let width = right.minX - left.maxX
+  guard width > 0 else { return nil }
+  let mid = (left.maxX + right.minX) * 0.5
+  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
+  guard centeredWidth > 0 else { return nil }
+  return ScreenNotch(
+    width: width, height: screen.safeAreaInsets.top, centeredDisplayWidth: centeredWidth)
+}
+
+func cutoutScreen(_ size: CGSize) -> NSScreen? {
+  NSScreen.screens.first { screen in
+    guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
+      screen.safeAreaInsets.top > 0
+    else { return false }
+    return abs(right.minX - left.maxX - size.width) <= 4
+      && abs(screen.safeAreaInsets.top - size.height) <= 4
+  }
+}
+
+@_silgen_name("move_signed") func signedEntry(
+  _ source: UnsafeMutablePointer<UInt>, _ destination: UnsafeMutablePointer<UInt>,
+  _ discriminator: UInt32
+) -> UInt
 
 func nestedFieldOffset<Root, Value>(
   _ root: Root.Type, _ names: [String], _ expected: Value.Type
@@ -7979,19 +8062,6 @@ private func resolveConcreteModifierType(_ desc: UnsafeRawPointer) -> (any ViewM
   else { return nil }
   let meta = callMetadataAccessor(fnPtr, 0)
   return unsafeBitCast(meta, to: Any.Type.self) as? any ViewModifier.Type
-}
-
-private func resolveDynamicPath(
-  _ root: Any.Type, _ names: [String], baseOffset: Int = 0
-) -> (offset: Int, type: Any.Type)? {
-  var current = root
-  var offset = baseOffset
-  for name in names {
-    guard let (childOffset, childType) = fieldInfo(current, name) else { return nil }
-    offset += childOffset
-    current = childType
-  }
-  return (offset, current)
 }
 
 private func validateOptionalCGFloatOffset(_ offset: Int, totalSize: Int) -> Bool {
@@ -8765,23 +8835,10 @@ private func detectBatteryBannerStyle(fromController controller: AnyObject) -> B
   return nil
 }
 
-private func screenNotch(_ screen: NSScreen) -> (width: CGFloat, centeredDisplayWidth: CGFloat)? {
-  guard screen.safeAreaInsets.top > 0,
-    let left = screen.auxiliaryTopLeftArea,
-    let right = screen.auxiliaryTopRightArea
-  else { return nil }
-  let width = right.minX - left.maxX
-  guard width > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return (width, centeredWidth)
-}
-
 // Battery banners only appear around the built-in notch, so measure the notched
 // screen rather than NSScreen.main, which follows keyboard focus and is often an
 // external display.
-private func activeMainDisplayNotch() -> (width: CGFloat, centeredDisplayWidth: CGFloat)? {
+private func activeMainDisplayNotch() -> ScreenNotch? {
   if let main = NSScreen.main, let notch = screenNotch(main) { return notch }
   for screen in NSScreen.screens {
     if let notch = screenNotch(screen) { return notch }
@@ -9101,28 +9158,15 @@ private nonisolated(unsafe) var airDropPlatterHandler:
 private nonisolated(unsafe) var airDropReadyHandler:
   ((UnsafeRawPointer, UnsafeMutableRawPointer) -> Void)?
 
-private func screenNotchMetrics(_ screen: NSScreen) -> (width: CGFloat, height: CGFloat, centeredDisplayWidth: CGFloat)? {
-  guard screen.safeAreaInsets.top > 0,
-    let left = screen.auxiliaryTopLeftArea,
-    let right = screen.auxiliaryTopRightArea
-  else { return nil }
-  let width = right.minX - left.maxX
-  guard width > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return (width, screen.safeAreaInsets.top, centeredWidth)
-}
-
 // Match the screen currently hosting the active menu bar / Live Activity:
 // if NSScreen.main is an external non-notched display, return nil so AirDrop
 // keeps Apple's native 274pt width on that external monitor.
-private func activeAirDropPlatterNotch() -> (width: CGFloat, height: CGFloat, centeredDisplayWidth: CGFloat)? {
+private func activeAirDropPlatterNotch() -> ScreenNotch? {
   if let main = NSScreen.main {
-    return screenNotchMetrics(main)
+    return screenNotch(main)
   }
   if let first = NSScreen.screens.first {
-    return screenNotchMetrics(first)
+    return screenNotch(first)
   }
   return nil
 }
@@ -9145,7 +9189,7 @@ func matchAirDropNotch(obstructionSize: CGSize, notchSizes: [CGSize]) -> CGSize?
 
 private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
   let notches = NSScreen.screens.compactMap { screen -> CGSize? in
-    guard let m = screenNotchMetrics(screen) else { return nil }
+    guard let m = screenNotch(screen) else { return nil }
     return CGSize(width: m.width, height: m.height)
   }
   return matchAirDropNotch(obstructionSize: obstructionSize, notchSizes: notches)
@@ -9153,19 +9197,6 @@ private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
 
 func compactAirDropTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {
   min(notchWidth + airDropCompactWingSpan, centeredDisplayWidth)
-}
-
-private func resolveDynamicPath(
-  _ root: Any.Type, _ names: [String], baseOffset: Int = 0
-) -> (offset: Int, type: Any.Type)? {
-  var current = root
-  var offset = baseOffset
-  for name in names {
-    guard let (childOffset, childType) = fieldInfo(current, name) else { return nil }
-    offset += childOffset
-    current = childType
-  }
-  return (offset, current)
 }
 
 private func resolveAirDropPlatterPlan(
@@ -9585,63 +9616,6 @@ private let faceTimeExecutable =
 let faceTimeExpandedWingSpan: CGFloat = 216
 
 private let faceTimeReadiness = OSAllocatedUnfairLock<Int32>(initialState: 0)
-
-@_silgen_name("mi_is_supported_build") private func rightBuild() -> Bool
-@_silgen_name("mi_is_writable_region") private func rawIsWritableRegion(
-  _ address: UnsafeRawPointer, _ bytes: Int
-) -> Bool
-@_silgen_name("mi_type_layout_size") private func typeLayoutSize(_ type: Any.Type) -> Int
-@_silgen_name("mi_prepare_witness_body") private func prepareWitnessBody(
-  _ index: UInt32, _ slot: UnsafeMutablePointer<UInt>, _ discriminator: UInt32
-) -> UInt
-
-@_silgen_name("swift_reflectionMirror_recursiveCount") private func fieldCount(_ type: Any.Type)
-  -> Int
-@_silgen_name("swift_reflectionMirror_recursiveChildMetadata") private func fieldType(
-  _ t: Any.Type, _ i: Int, _ d: UnsafeMutableRawPointer
-) -> Any.Type
-@_silgen_name("swift_reflectionMirror_recursiveChildOffset") private func fieldOffset(
-  _ t: Any.Type, _ i: Int
-) -> Int
-
-private struct ReflectionFieldMetadata {
-  var name: UnsafePointer<CChar>? = nil
-  var freeName: (@convention(c) (UnsafePointer<CChar>?) -> Void)? = nil
-  var isStrong: Bool = false
-  var isVar: Bool = false
-}
-
-private func fieldInfo(_ type: Any.Type, _ name: String) -> (Int, Any.Type)? {
-  for index in 0..<fieldCount(type) {
-    var metadata = ReflectionFieldMetadata()
-    let field = withUnsafeMutablePointer(to: &metadata) { fieldType(type, index, $0) }
-    let matches = metadata.name.map { String(cString: $0) == name } ?? false
-    if let free = metadata.freeName { free(metadata.name) }
-    if matches { return (fieldOffset(type, index), field) }
-  }
-  return nil
-}
-
-private func genericTypeArguments(_ type: Any.Type, count: Int) -> [Any.Type] {
-  let metadata = unsafeBitCast(type, to: UnsafeRawPointer.self)
-  return (0..<count).map { index in
-    let arg = metadata.advanced(by: 16 + index * MemoryLayout<UnsafeRawPointer>.size)
-      .load(as: UnsafeRawPointer.self)
-    return unsafeBitCast(arg, to: Any.Type.self)
-  }
-}
-
-private func witnessTable(_ t: any View.Type) -> UnsafeMutablePointer<UInt> {
-  var t = t
-  return withUnsafeBytes(of: &t) {
-    $0.load(
-      fromByteOffset: MemoryLayout<UnsafeRawPointer>.size, as: UnsafeMutablePointer<UInt>.self)
-  }
-}
-
-private func isWritableRegion(_ p: UnsafeMutablePointer<UInt>, bytes: Int) -> Bool {
-  rawIsWritableRegion(UnsafeRawPointer(p), bytes)
-}
 
 struct FaceTimeNotchMetrics: Equatable {
   let width: CGFloat
@@ -10188,7 +10162,7 @@ MACISLAND_SPOTLIGHT_M
     -c "$SCRATCH/provider-body.S" -o "$SCRATCH/provider-body.o"
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
-    "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
+    "$SCRATCH/reflection.swift" "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
     "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
     -Xlinker -undefined -Xlinker dynamic_lookup \
@@ -10207,7 +10181,7 @@ MACISLAND_SPOTLIGHT_M
     -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
     -module-name MacIslandCall \
     -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
-    "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    "$SCRATCH/reflection.swift" "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
     -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
     -o "$SCRATCH/notch-call.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"

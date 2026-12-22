@@ -1,6 +1,5 @@
 """Run the Siri AI patch against the real CampoUIInternal in an isolated test process."""
 
-import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from helpers import SUPPORTED_BUILDS, current_build, macosx_sdk_path, write_supported_builds_header
+from helpers import macosx_sdk_path, requires_supported_build, write_supported_builds_header
 
 ROOT = HERE.parent
 PROVIDERS = ROOT / "src/providers"
@@ -25,11 +24,7 @@ class SpotlightSourceParityTests(unittest.TestCase):
         self.assertEqual(MODULAR_SPOTLIGHT.read_text(encoding="utf-8").rstrip("\n"), embedded.rstrip("\n"))
 
 
-@unittest.skipUnless(
-    sys.platform == "darwin" and platform.machine() == "arm64"
-    and current_build() in SUPPORTED_BUILDS,
-    f"requires macOS 27.3 beta {' or '.join(SUPPORTED_BUILDS)}",
-)
+@requires_supported_build
 class SpotlightSupportTests(unittest.TestCase):
     def test_patch_selects_the_hardware_cutout_path_and_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temp:
