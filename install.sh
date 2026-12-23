@@ -164,7 +164,7 @@ ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
 ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
 # Single source of truth for verified OS builds. Every native hook resolves
 # symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g")
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g", "26D5036l")
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
@@ -10092,7 +10092,7 @@ extern bool mi_is_writable_region(const void *address, size_t bytes);
 // inside Siri AI selects Apple's hardware path without changing global
 // MobileGestalt answers or hooking any method.
 //
-// On 26C5035r, 26C5047e, 26C5056a, 26C60, and 26D5036g the cached fast path is:
+// On 26C5035r, 26C5047e, 26C5056a, 26C60, 26D5036g, and 26D5036l the cached fast path is:
 //   adrp x8, sOnce@PAGE;  ldr x8, [x8, sOnce@PAGEOFF]; cmn x8, #1; b.ne slow
 //   adrp x8, sSupports@PAGE; ldrb w0, [x8, sSupports@PAGEOFF]; ret
 static atomic_int state;
