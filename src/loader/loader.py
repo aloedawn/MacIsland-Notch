@@ -64,6 +64,11 @@ CALL_NOT_LOADED = -101
 # Automatic provider attaches wait while the 1-minute load average exceeds
 # this many runnable threads per CPU (indexing right after an OS update).
 HIGH_LOAD_PER_CPU = 2.0
+# AirDropUI and MacInCallService start only when someone AirDrops to this Mac
+# or calls it, and the prompt they show is what the user is about to click.
+# Each provider attach stops the process for seconds (two attaches per patch),
+# so a fresh on-demand provider is left alone until it has run this long.
+ON_DEMAND_SETTLE_SECONDS = 120
 REAPPLY_WINDOW = 15 * 60
 WATCH_LOG_PREDICATE = (
     'process == "MenuBarAgent" AND subsystem == "com.apple.FrontBoard" '
@@ -84,6 +89,7 @@ class ProviderSpec:
     stop_notice: Optional[str] = None
     library_name: str = "notch-music.dylib"
     container_bundle: Optional[str] = None
+    on_demand: bool = False
 
 
 PROVIDERS = (
@@ -105,11 +111,13 @@ PROVIDERS = (
     ),
     ProviderSpec(
         "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
+        on_demand=True,
     ),
     ProviderSpec(
         "facetime", FACETIME_EXE, "com.apple.InCallService", "facetime_pid",
         library_name="notch-call.dylib",
         container_bundle="com.apple.InCallService",
+        on_demand=True,
     ),
 )
 MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
@@ -560,6 +568,35 @@ def process_identity(pid):
                             capture_output=True, text=True)
     start = result.stdout.strip()
     return f"{pid}@{start}" if result.returncode == 0 and start else None
+
+
+def process_age(pid):
+    """Seconds since the process started, or None if it cannot be read."""
+    if not pid:
+        return None
+    result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "etime="],
+                            capture_output=True, text=True)
+    text = result.stdout.strip()
+    if result.returncode != 0 or not text:
+        return None
+    days, _, clock = text.rpartition("-")
+    try:
+        parts = [int(part) for part in clock.split(":")]
+        seconds = 0
+        for part in parts:
+            seconds = seconds * 60 + part
+        return seconds + int(days or 0) * 86400
+    except ValueError:
+        return None
+
+
+def provider_settling(spec, pid):
+    """True while an on-demand provider may still be showing its first prompt."""
+    if not spec.on_demand or not pid:
+        return False
+    age = process_age(pid)
+    # An unreadable age usually means the provider just exited; never attach blind.
+    return age is None or age < ON_DEMAND_SETTLE_SECONDS
 
 
 def is_traced(pid):
@@ -1077,6 +1114,9 @@ def inject(state, *, force_debugger=False, only_unpatched_providers=False, launc
         current_id = process_identity(get_pid()) if only_unpatched_providers else None
         if only_unpatched_providers and current_id and current_id == state.get(spec.name):
             state[spec.name] = current_id
+        elif spec.on_demand and provider_settling(spec, get_pid()):
+            # Left unrecorded, so the watcher patches it once it is idle.
+            state.pop(spec.name, None)
         else:
             launch = launch_music if spec.launch_on_install else False
             patched = prepare_spec_safely(spec, spec_lib, lldb, launch=launch)
@@ -1197,9 +1237,22 @@ def ensure_locked(library_path, state):
         spec_lib = provider_library(library_path, spec)
         if not spec_lib.is_file():
             continue
-        identity = provider_identity(spec)
+        try:
+            provider = provider_pid_getter(spec)()
+            identity = process_identity(provider)
+        except Exception:
+            continue
         # Optional providers start on demand; do not launch them here.
-        if not identity or identity == state.get(spec.name) or not take_attempt(state, spec.name, now=now):
+        if not identity or identity == state.get(spec.name):
+            continue
+        if provider_settling(spec, provider):
+            if state.get(f"{spec.name}_settling") != identity:
+                log(f"{spec.name.capitalize()} UI provider {identity} just started for a user prompt; "
+                    f"patching it after {ON_DEMAND_SETTLE_SECONDS} s")
+                state[f"{spec.name}_settling"] = identity
+            continue
+        state.pop(f"{spec.name}_settling", None)
+        if not take_attempt(state, spec.name, now=now):
             continue
         log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
         lldb = find_lldb(required=False)
