@@ -39,16 +39,13 @@ static char bubbleScaledKey;
 static char bubbleParentKey;
 static NSString *const MacIslandBubbleAnimationKey = @"MacIslandDetachedBubble";
 
-// Parents whose children may be bubble items, compared by pointer only on the
-// hot path; a match implies the parent is alive because it still owns the child.
-enum { MacIslandBubbleParentSlots = 8 };
-static __unsafe_unretained CALayer *bubbleParents[MacIslandBubbleParentSlots];
+// The display link only reads the atomic association. Reconcile membership
+// and rollback on the main queue, without retaining windows or their layers.
+static NSHashTable<CALayer *> *bubbleParents;
+static NSHashTable<CALayer *> *scaledItems;
 
 static BOOL isTrackedParent(CALayer *parent) {
-    if (!parent) return NO;
-    for (NSUInteger i = 0; i < MacIslandBubbleParentSlots; i++)
-        if (bubbleParents[i] == parent) return YES;
-    return NO;
+    return parent && objc_getAssociatedObject(parent, &bubbleParentKey) != nil;
 }
 
 static BOOL hasMergeFilters(CALayer *layer) {
@@ -104,11 +101,11 @@ static CGRect nativeFrame(CALayer *layer) {
 
 static void updateBubbleItem(CALayer *layer) {
     if ([layer.name hasPrefix:@"EventRegionViewDisplayItem-"]) return;
-    BOOL scaled = objc_getAssociatedObject(layer, &bubbleScaledKey) != nil;
+    NSValue *lastWrite = objc_getAssociatedObject(layer, &bubbleScaledKey);
+    BOOL scaled = lastWrite != nil;
     CATransform3D target = CATransform3DIdentity;
     NSRect cutout;
     CALayer *scene = layer.superlayer;
-    if (hasMergeFilters(scene)) scene = scene.superlayer;
     if (sceneCutout(scene, &cutout))
         target = MacIslandDetachedBubbleTransform(nativeFrame(layer), layer.anchorPoint, cutout,
                                                   MacIslandDetachedBubbleDiameter);
@@ -116,6 +113,11 @@ static void updateBubbleItem(CALayer *layer) {
     if (!wantsScale && !scaled) return;
     CATransform3D current = layer.sublayerTransform;
     // Never take over a sublayerTransform MenuBarAgent set itself.
+    if (scaled && !CATransform3DEqualToTransform(current, lastWrite.CATransform3DValue)) {
+        objc_setAssociatedObject(layer, &bubbleScaledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [scaledItems removeObject:layer];
+        return;
+    }
     if (!scaled && !CATransform3DIsIdentity(current)) return;
     if (CATransform3DEqualToTransform(current, target)) {
         if (!wantsScale) objc_setAssociatedObject(layer, &bubbleScaledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -138,7 +140,10 @@ static void updateBubbleItem(CALayer *layer) {
         [layer removeAnimationForKey:MacIslandBubbleAnimationKey];
     }
     [CATransaction commit];
-    objc_setAssociatedObject(layer, &bubbleScaledKey, wantsScale ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (wantsScale) [scaledItems addObject:layer];
+    else [scaledItems removeObject:layer];
+    objc_setAssociatedObject(layer, &bubbleScaledKey, wantsScale ? [NSValue valueWithCATransform3D:target] : nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static void refreshChildren(CALayer *parent) {
@@ -189,22 +194,40 @@ static void hookedInsertAbove(CALayer *parent, SEL selector, CALayer *layer, CAL
     layerChanged(layer);
 }
 
-static void trackScene(CALayer *scene, NSScreen *screen, NSUInteger *count) {
-    if (objc_getAssociatedObject(scene, &bubbleParentKey) != screen)
-        objc_setAssociatedObject(scene, &bubbleParentKey, screen, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (*count < MacIslandBubbleParentSlots) bubbleParents[(*count)++] = scene;
-    for (CALayer *child in [scene.sublayers copy])
-        if (hasMergeFilters(child) && *count < MacIslandBubbleParentSlots) bubbleParents[(*count)++] = child;
+static void trackScene(CALayer *scene, NSScreen *screen, NSHashTable<CALayer *> *parents) {
+    [parents addObject:scene];
+    objc_setAssociatedObject(scene, &bubbleParentKey, screen, OBJC_ASSOCIATION_RETAIN);
+    for (CALayer *child in [scene.sublayers copy]) {
+        if (!hasMergeFilters(child)) continue;
+        [parents addObject:child];
+        objc_setAssociatedObject(child, &bubbleParentKey, screen, OBJC_ASSOCIATION_RETAIN);
+    }
 }
 
-static void finishTracking(NSUInteger count) {
-    for (NSUInteger i = count; i < MacIslandBubbleParentSlots; i++) bubbleParents[i] = nil;
-    for (NSUInteger i = 0; i < count; i++) refreshChildren(bubbleParents[i]);
+static void finishTracking(NSHashTable<CALayer *> *parents) {
+    if (!scaledItems) scaledItems = [NSHashTable weakObjectsHashTable];
+    for (CALayer *old in bubbleParents.allObjects) {
+        if (![parents containsObject:old])
+            objc_setAssociatedObject(old, &bubbleParentKey, nil, OBJC_ASSOCIATION_RETAIN);
+    }
+    bubbleParents = parents;
+    for (CALayer *layer in scaledItems.allObjects) {
+        if (isTrackedParent(layer.superlayer)) continue;
+        NSValue *last = objc_getAssociatedObject(layer, &bubbleScaledKey);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [layer removeAnimationForKey:MacIslandBubbleAnimationKey];
+        if (last && CATransform3DEqualToTransform(layer.sublayerTransform, last.CATransform3DValue))
+            baseSetSublayerTransform(layer, @selector(setSublayerTransform:), CATransform3DIdentity);
+        [CATransaction commit];
+        objc_setAssociatedObject(layer, &bubbleScaledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [scaledItems removeObject:layer];
+    }
+    for (CALayer *parent in parents.allObjects) refreshChildren(parent);
 }
 
-// Rebuild the tracked parents from the island windows on the notched screens.
 static void rescanBubbleParents(void) {
-    NSUInteger count = 0;
+    NSHashTable *parents = [NSHashTable weakObjectsHashTable];
     for (NSWindow *window in NSApp.windows) {
         CALayer *scene = window.contentView.layer;
         NSScreen *screen = window.screen;
@@ -212,9 +235,19 @@ static void rescanBubbleParents(void) {
             [NSStringFromClass(scene.class) containsString:@"MBGated_"] &&
             fabs(window.frame.size.width - screen.frame.size.width) < 1 &&
             fabs(window.frame.size.height - screen.frame.size.height) < 1;
-        if (eligible) trackScene(scene, screen, &count);
+        if (eligible) trackScene(scene, screen, parents);
     }
-    finishTracking(count);
+    finishTracking(parents);
+}
+
+static void scheduleBubbleScan(void) {
+    static BOOL pending;
+    if (pending) return;
+    pending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pending = NO;
+        rescanBubbleParents();
+    });
 }
 
 static void loadBaseLayerSetters(void) {
@@ -234,9 +267,9 @@ static BOOL replaceLayerMethod(SEL selector, IMP replacement, void **original) {
 #ifdef MACISLAND_TESTING
 void MacIslandTrackBubbleSceneForTesting(CALayer *scene, NSScreen *screen) {
     loadBaseLayerSetters();
-    NSUInteger count = 0;
-    trackScene(scene, screen, &count);
-    finishTracking(count);
+    NSHashTable *parents = [NSHashTable weakObjectsHashTable];
+    if (scene && screen) trackScene(scene, screen, parents);
+    finishTracking(parents);
 }
 #endif
 
@@ -263,6 +296,6 @@ static void installDetachedBubbleScale(void) {
                                           NSWindowDidChangeScreenNotification,
                                           NSApplicationDidChangeScreenParametersNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
-                                                        usingBlock:^(__unused NSNotification *note) { rescanBubbleParents(); }];
+                                                        usingBlock:^(__unused NSNotification *note) { scheduleBubbleScan(); }];
     });
 }

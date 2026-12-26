@@ -4,16 +4,19 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import time
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+import mi_state
+
 MODE, SOURCE = sys.argv[1], Path(sys.argv[2])
 ROOT = Path.home() / 'Library/MacIsland'
 AGENT = Path.home() / 'Library/LaunchAgents/com.macisland.loader.plist'
-BACKUP = ROOT / 'notch-backup'
-STATE = BACKUP / 'state.plist'
+STATE = ROOT / 'installation.plist'
+LEGACY_STATE = ROOT / 'notch-backup/state.plist'
 DOMAIN = f'gui/{os.getuid()}'
 MENU_SERVICE = f'{DOMAIN}/com.apple.MenuBarAgent'
 ALLOW_UNVERIFIED_ENV = 'MACISLAND_ALLOW_UNVERIFIED_BUILD'
@@ -34,9 +37,11 @@ CALL_CONTAINER_COPY = (
 FILES[MUSIC.name] = MUSIC
 FILES[CALL.name] = CALL
 PROVIDER_LIBS = (MUSIC, CALL)
+LOADER_MODULES = ('mi_processes.py', 'mi_state.py', 'mi_watch.py', 'mi_diagnostics.py')
+FILES.update({name: ROOT / name for name in LOADER_MODULES})
+FILES[ALLOW_UNVERIFIED_FILE.name] = ALLOW_UNVERIFIED_FILE
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
-                                      'loader-state.json', 'loader-state.json.next',
-                                      ALLOW_UNVERIFIED_FILE.name)]
+                                      'loader-state.json', 'loader-state.json.next')]
 WATCHER_THROTTLE_INTERVAL = 10
 
 
@@ -103,74 +108,69 @@ def path_entry_exists(path):
     return path.is_symlink() or path.is_file()
 
 
-def copy_entry(source, destination):
-    destination.unlink(missing_ok=True)
-    if source.is_symlink():
-        destination.symlink_to(os.readlink(source))
-    else:
-        shutil.copy2(source, destination)
-
-
 def replace_file(source, destination, mode):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staged = destination.with_name(destination.name + '.notch-next')
-    staged.unlink(missing_ok=True)
-    try:
-        if source.is_symlink():
-            staged.symlink_to(os.readlink(source))
-        else:
-            shutil.copyfile(source, staged)
-            staged.chmod(mode)
-        staged.replace(destination)
-    finally:
-        staged.unlink(missing_ok=True)
+    if source.is_symlink():  # Original file from a v1 uninstall.
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staged = destination.with_name(destination.name + '.notch-next')
+        staged.symlink_to(os.readlink(source))
+        try:
+            staged.replace(destination)
+        finally:
+            staged.unlink(missing_ok=True)
+    else:
+        mi_state.write_entry(destination, source.read_bytes(), mode)
 
 
-def save_original():
-    if STATE.is_file():
-        state = plistlib.loads(STATE.read_bytes())
-        changed = False
-        for extra in PROVIDER_LIBS:
-            if extra.name not in state['files']:
-                if path_entry_exists(extra):
-                    raise RuntimeError(f'Unmanaged provider library exists: {extra}')
-                state['files'][extra.name] = {'existed': False, 'mode': 0o755}
-                changed = True
-        if changed:
-            temporary = BACKUP / 'state.next'
-            temporary.write_bytes(plistlib.dumps(state))
-            temporary.chmod(0o600)
-            temporary.replace(STATE)
-        return state
-    for extra in PROVIDER_LIBS:
-        if path_entry_exists(extra):
-            raise RuntimeError(f'Unmanaged provider library exists: {extra}')
-    if BACKUP.exists():
-        raise RuntimeError(f'Incomplete backup exists: {BACKUP}; refusing to overwrite it')
-    state = {'version': 1, 'files': {}, 'preferences': [],
-             'auxiliary_existed': {p.name: p.exists() for p in AUXILIARY}}
-    # Read every setting before creating or modifying installation state.
-    for domain, key, _ in active_preferences():
-        state['preferences'].append({'domain': domain, 'key': key, **preference(domain, key)})
-    BACKUP.mkdir(parents=True, mode=0o700)
+def installation_state():
+    """v1 systems may have pre-existing user files. Never discard those on migration."""
+    for path in (STATE, LEGACY_STATE):
+        if path.is_symlink():
+            raise RuntimeError(f'Unexpected installation symlink: {path}')
+        if path.is_file():
+            state = plistlib.loads(path.read_bytes())
+            if state.get('version') not in (1, 2) or not set(state['files']).issubset(FILES):
+                raise RuntimeError(f'Unrecognized installation metadata: {path}')
+            return state
+    return None
+
+
+def installation_receipt(previous, preferences):
+    managed = set(previous['files']) if previous else set()
+    if previous and previous['version'] == 1:
+        if any(item['existed'] for item in previous['files'].values()):
+            raise RuntimeError('A legacy installation holds original user files. Uninstall it first to restore them.')
+        if not previous['auxiliary_existed'].get(ALLOW_UNVERIFIED_FILE.name):
+            managed.add(ALLOW_UNVERIFIED_FILE.name)
+    for name, path in FILES.items():
+        if path.is_symlink() or (path.exists() and (name not in managed or not path.is_file())):
+            raise RuntimeError(f'Refusing to replace unmanaged entry: {path}')
+    original = list(previous['preferences']) if previous else []
+    saved_keys = {(v['domain'], v['key']) for v in original}
+    for domain, key, value in preferences:
+        if (domain, key) not in saved_keys:
+            original.append({'domain': domain, 'key': key, **value})
+    digests = []
+    if not path_entry_exists(CALL_CONTAINER_COPY):
+        digests.append(mi_state.file_digest(SOURCE / CALL.name))
+    elif previous and mi_state.owns_call_copy(CALL_CONTAINER_COPY, previous):
+        digests = list(dict.fromkeys((mi_state.file_digest(CALL_CONTAINER_COPY),
+                                      mi_state.file_digest(SOURCE / CALL.name))))
+    return {
+        'version': 2, 'call_copy_digests': digests,
+        'files': list(FILES),
+        'preferences': original,
+        'auxiliary_existed': (previous['auxiliary_existed'] if previous else
+                              {p.name: p.exists() for p in AUXILIARY}),
+        'container_dir_existed': (previous or {}).get('container_dir_existed', CALL_CONTAINER_COPY.parent.exists()),
+    }
+
+
+def retire_legacy_state():
+    LEGACY_STATE.unlink(missing_ok=True)
     try:
-        for name, path in FILES.items():
-            exists = path_entry_exists(path)
-            mode = 0o644 if not exists or path.is_symlink() else (path.stat().st_mode & 0o777)
-            state['files'][name] = {'existed': exists, 'mode': mode}
-            if exists:
-                copy_entry(path, BACKUP / name)
-        temporary = BACKUP / 'state.next'
-        temporary.write_bytes(plistlib.dumps(state))
-        temporary.chmod(0o600)
-        temporary.replace(STATE)
-    except BaseException:
-        # Only files created by this attempt, before any live state was changed.
-        for name in [*FILES, 'state.next', 'state.plist']:
-            (BACKUP / name).unlink(missing_ok=True)
-        BACKUP.rmdir()
-        raise
-    return state
+        LEGACY_STATE.parent.rmdir()
+    except OSError:
+        pass  # Never remove unrelated files.
 
 
 def preferred_loader_script():
@@ -201,96 +201,62 @@ def _stop_installed_providers(*, required=True, check_state=None):
     return b'Stopped patched Spotlight' in result.stdout.splitlines()
 
 
-def _restore_files_and_preferences(file_entries, backup_dir, preferences):
-    for name, details in file_entries.items():
-        path = FILES[name]
-        if details['existed']:
-            replace_file(backup_dir / name, path, details['mode'])
-        else:
-            path.unlink(missing_ok=True)
-    for domain, key, saved in preferences:
-        write_preference(domain, key, saved)
-
-
-def restore_original(state, stopped_spotlight=False):
-    for name, details in state['files'].items():
-        if details['existed'] and not path_entry_exists(BACKUP / name):
-            raise RuntimeError(f'Missing backup: {BACKUP / name}; restoration stopped')
-    # Stop the periodic check first, so it cannot reapply what is being removed.
+def restore_original(state):
+    legacy = state['version'] == 1
+    originals = {name: item for name, item in state['files'].items() if item['existed']} if legacy else {}
+    for name in originals:
+        if not path_entry_exists(LEGACY_STATE.parent / name):
+            raise RuntimeError(f'Missing original file: {name}')
     run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
-    stopped_spotlight = _stop_installed_providers(required=False, check_state=state) or stopped_spotlight
-    preferences = [(saved['domain'], saved['key'], saved) for saved in state['preferences']]
-    _restore_files_and_preferences(state['files'], BACKUP, preferences)
-    if state['files']['agent.plist']['existed']:
+    stopped_spotlight = _stop_installed_providers(required=False, check_state=state)
+    for saved in state['preferences']:
+        write_preference(saved['domain'], saved['key'], saved)
+    for name in state['files']:
+        if name in originals:
+            replace_file(LEGACY_STATE.parent / name, FILES[name], originals[name]['mode'])
+        else:
+            FILES[name].unlink(missing_ok=True)
+    if 'agent.plist' in originals:
         run('/bin/launchctl', 'bootstrap', DOMAIN, str(AGENT))
     else:
         run('/bin/launchctl', 'kickstart', '-k', MENU_SERVICE)
     if stopped_spotlight:
         reload_running_spotlight(stopped=True, ensure=False)
-    for name in FILES:
-        (BACKUP / name).unlink(missing_ok=True)
-    STATE.unlink()
-    BACKUP.rmdir()
     for path in AUXILIARY:
-        # States written by earlier versions do not list newer auxiliary files.
         if not state['auxiliary_existed'].get(path.name, False):
             path.unlink(missing_ok=True)
-    if CALL_CONTAINER_COPY.is_file() or CALL_CONTAINER_COPY.is_symlink():
-        CALL_CONTAINER_COPY.unlink(missing_ok=True)
-        try:
-            CALL_CONTAINER_COPY.parent.rmdir()
-        except OSError:
-            pass
-
-
-def sync_allow_unverified_file(enabled=None):
-    active = allow_unverified_build() if enabled is None else bool(enabled)
-    if active:
-        staged = ALLOW_UNVERIFIED_FILE.with_name(ALLOW_UNVERIFIED_FILE.name + '.notch-next')
-        staged.unlink(missing_ok=True)
-        try:
-            staged.write_text('1\n', encoding='utf-8')
-            staged.chmod(0o600)
-            staged.replace(ALLOW_UNVERIFIED_FILE)
-        finally:
-            staged.unlink(missing_ok=True)
-    else:
+    if legacy and not state['auxiliary_existed'].get(ALLOW_UNVERIFIED_FILE.name):
         ALLOW_UNVERIFIED_FILE.unlink(missing_ok=True)
+    if mi_state.owns_call_copy(CALL_CONTAINER_COPY, state):
+        CALL_CONTAINER_COPY.unlink()
+        if not state.get('container_dir_existed', True):
+            try:
+                CALL_CONTAINER_COPY.parent.rmdir()
+            except OSError:
+                pass
+    for name in originals:
+        (LEGACY_STATE.parent / name).unlink()
+    if legacy:
+        retire_legacy_state()
+    STATE.unlink(missing_ok=True)
 
 
-def snapshot_current():
-    """Copy the currently installed files, so a failed upgrade can return to them."""
-    folder = SOURCE / 'previous'
-    folder.mkdir()
-    snapshot = {}
-    for name, path in FILES.items():
-        exists = path_entry_exists(path)
-        mode = 0o644 if not exists or path.is_symlink() else (path.stat().st_mode & 0o777)
-        snapshot[name] = {'existed': exists, 'mode': mode}
-        if exists:
-            copy_entry(path, folder / name)
-    preferences = [
-        (domain, key, preference(domain, key)) for domain, key, _ in active_preferences()
-    ]
-    allow_unverified_existed = path_entry_exists(ALLOW_UNVERIFIED_FILE)
-    return snapshot, preferences, allow_unverified_existed
-
-
-def restore_previous(previous, stopped_spotlight=False):
-    """Return to the installation that was working before this upgrade."""
-    snapshot, preferences, allow_unverified_existed = previous
-    folder = SOURCE / 'previous'
+def rollback(entries, values, stopped_spotlight):
+    """Restore only the current transaction. File contents never go into the receipt."""
     run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
     stopped_spotlight = _stop_installed_providers(required=False) or stopped_spotlight
-    _restore_files_and_preferences(snapshot, folder, preferences)
-    sync_allow_unverified_file(allow_unverified_existed)
-    # Clear state recorded by the failed upgrade and synchronously restore the
-    # previous loader before enabling its periodic LaunchAgent.
+    for path, entry in entries.items():
+        if entry is None:
+            path.unlink(missing_ok=True)
+        else:
+            mi_state.write_entry(path, *entry)
+    for domain, key, saved in values:
+        write_preference(domain, key, saved)
     (ROOT / 'loader-state.json').unlink(missing_ok=True)
     (ROOT / 'loader-state.json.next').unlink(missing_ok=True)
-    if snapshot['island.dylib']['existed'] and snapshot['loader.py']['existed']:
+    if entries[ROOT / 'island.dylib'] and entries[ROOT / 'loader.py']:
         subprocess.run(['/usr/bin/python3', str(ROOT / 'loader.py')], check=False)
-    if snapshot['agent.plist']['existed']:
+    if entries[AGENT]:
         run('/bin/launchctl', 'bootstrap', DOMAIN, str(AGENT), required=False)
     else:
         run('/bin/launchctl', 'kickstart', '-k', MENU_SERVICE, required=False)
@@ -339,39 +305,47 @@ def reload_running_spotlight(*, stopped=False, ensure=True):
 
 
 def install():
-    upgrading = STATE.is_file()
-    state = save_original()
-    previous = snapshot_current() if upgrading else None
+    previous = installation_state()
+    preferences = active_preferences()
+    values = [(d, k, preference(d, k)) for d, k, _ in preferences]
+    state = installation_receipt(previous, values)
+    # Rollback lives only in process memory until the new agent starts.
+    targets = [*FILES.values(), STATE]
+    if state["call_copy_digests"]:
+        targets.append(CALL_CONTAINER_COPY)
+    entries = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.is_file() else None
+               for path in targets}
     stopped_spotlight = False
     try:
         # Stop the previous periodic check before replacing what it loads.
         run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
         stopped_spotlight = _stop_installed_providers(required=False, check_state=state)
         replace_file(SOURCE / 'island.dylib', ROOT / 'island.dylib', 0o755)
-        replace_file(SOURCE / 'loader.py', ROOT / 'loader.py', 0o644)
+        for name in (*LOADER_MODULES, 'loader.py'):
+            replace_file(SOURCE / name, FILES[name], 0o644)
         replace_file(SOURCE / MUSIC.name, MUSIC, 0o755)
         replace_file(SOURCE / CALL.name, CALL, 0o755)
-        sync_allow_unverified_file()
-        for domain, key, value in active_preferences():
+        if allow_unverified_build():
+            mi_state.write_entry(ALLOW_UNVERIFIED_FILE, b'1\n', 0o600)
+        else:
+            ALLOW_UNVERIFIED_FILE.unlink(missing_ok=True)
+        for domain, key, value in preferences:
             write_preference(domain, key, {'present': True, 'value': value})
+        mi_state.write_entry(STATE, plistlib.dumps(state), 0o600)
         # Apply synchronously first; the island must load. Provider layouts
         # are optional and only reported if they cannot be applied.
         subprocess.run(['/usr/bin/python3', str(ROOT / 'loader.py')], check=True)
-        (SOURCE / 'agent.plist').write_bytes(plistlib.dumps(agent_definition()))
-        replace_file(SOURCE / 'agent.plist', AGENT, 0o644)
+        mi_state.write_entry(AGENT, plistlib.dumps(agent_definition()), 0o644)
         # Its first run finds the instances just patched and leaves them alone.
         run('/bin/launchctl', 'bootstrap', DOMAIN, str(AGENT))
     except BaseException:
-        if previous is not None:
-            print('Upgrade failed; restoring the previously installed version.', file=sys.stderr)
-            restore_previous(previous, stopped_spotlight)
-        else:
-            print('Installation failed; restoring the saved pre-install state.', file=sys.stderr)
-            restore_original(state, stopped_spotlight)
+        print('Installation failed; rolling back this operation.', file=sys.stderr)
+        rollback(entries, values, stopped_spotlight)
         raise
+    if previous and previous['version'] == 1:
+        retire_legacy_state()
     reload_running_spotlight(stopped=stopped_spotlight)
     print('Installed MacIsland Notch. Login injection and automatic reapplication are enabled.')
-    print(f'Original files and preferences: {BACKUP}')
 
 
 def main():
@@ -381,10 +355,11 @@ def main():
     with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if MODE == '--uninstall':
-            if not STATE.is_file():
-                raise RuntimeError('No MacIsland Notch backup found; existing MacIsland files were left untouched')
-            restore_original(plistlib.loads(STATE.read_bytes()))
-            print('Removed MacIsland Notch; restored the saved pre-install files and preferences.')
+            state = installation_state()
+            if state is None:
+                raise RuntimeError('No managed MacIsland Notch installation found')
+            restore_original(state)
+            print('Removed MacIsland Notch and restored the original preferences.')
         else:
             install()
 

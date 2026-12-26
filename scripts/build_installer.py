@@ -32,6 +32,7 @@ def render_installer() -> str:
     chunks: list[str] = []
     embedded: set[Path] = set()
     seen_tags: set[str] = set()
+    destinations: set[str] = set()
     for lineno, line in enumerate(RUNNER.read_text(encoding="utf-8").splitlines(keepends=True), start=1):
         match = EMBED_PATTERN.match(line)
         if not match:
@@ -40,6 +41,9 @@ def render_installer() -> str:
         indent, rel_source, dest_name, tag = match.groups()
         if "/" in dest_name or dest_name in {".", ".."}:
             raise RuntimeError(f"{RUNNER}:{lineno}: destination must be a flat filename: {dest_name}")
+        if dest_name in destinations:
+            raise RuntimeError(f"{RUNNER}:{lineno}: duplicate embedded filename: {dest_name}")
+        destinations.add(dest_name)
         if tag in seen_tags:
             raise RuntimeError(f"{RUNNER}:{lineno}: duplicate heredoc tag: {tag}")
         seen_tags.add(tag)

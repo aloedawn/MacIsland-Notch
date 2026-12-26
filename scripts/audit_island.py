@@ -21,7 +21,11 @@ def _load_loader() -> types.ModuleType:
     spec = importlib.util.spec_from_file_location("macisland_loader", ROOT / "src/loader/loader.py")
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses in loader.py look themselves up here
-    spec.loader.exec_module(module)
+    sys.path.insert(0, str(ROOT / "src/loader"))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.pop(0)
     return module
 
 
@@ -252,8 +256,8 @@ def analyze_scene_record(record: dict[str, Any]) -> dict[str, Any]:
     patched = record.get("patched") or {}
     notch = record.get("notch") or {}
     viewport = record.get("viewport") or {}
-    _as_float = loader._audit_float
-    verdict = loader._analyze_audit_record(record)
+    _as_float = loader.mi_diagnostics._audit_float
+    verdict = loader.mi_diagnostics._analyze_audit_record(record)
     return {
         **{key: verdict[key] for key in ("client", "elementKind", "role", "layoutMode", "family")},
         "notch": {"w": _as_float(notch.get("w")), "h": _as_float(notch.get("h"))},
@@ -272,40 +276,7 @@ def analyze_scene_record(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def summarize_audit_log(log_path: Path) -> dict[str, Any]:
-    if not log_path.is_file():
-        return {"scene_groups": [], "short_host_events": [], "total_records": 0}
-    grouped: dict[str, dict[str, Any]] = {}
-    jitter_roles: set[str] = set()
-    short_events: list[dict[str, Any]] = []
-    total = 0
-    for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        total += 1
-        event = rec.get("event")
-        if event == "scene_settings":
-            analyzed = analyze_scene_record(rec)
-            key = json.dumps(
-                [rec.get("client"), rec.get("elementKind"), analyzed["role"], rec.get("layoutMode"), rec.get("family")],
-                sort_keys=True,
-            )
-            if "COMPACT_TRANSITION_MARGIN_JITTER" in analyzed["flags"]:
-                jitter_roles.add(key)
-            if key in jitter_roles and "COMPACT_TRANSITION_MARGIN_JITTER" not in analyzed["flags"]:
-                analyzed["flags"] = [f for f in analyzed["flags"] if f != "OK"] + ["COMPACT_TRANSITION_MARGIN_JITTER"]
-            grouped[key] = analyzed
-        elif event == "short_host":
-            short_events.append(rec)
-    return {
-        "total_records": total,
-        "scene_groups": list(grouped.values()),
-        "short_host_events": short_events,
-    }
+    return loader.mi_diagnostics.summarize_audit_log(log_path, analyze_scene_record)
 
 
 def format_markdown_report(summary: dict[str, Any]) -> str:

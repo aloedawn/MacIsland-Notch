@@ -38,7 +38,7 @@ trap 'exit 143' TERM
 
 # defaults(1) with an absolute plist path can address a different preferences
 # namespace from the entitled app group. Use the same explicit container as
-# MenuBarAgent for both backup and restoration, leaving Apple's other keys alone.
+# MenuBarAgent for both installation and restoration, leaving Apple's other keys alone.
 cat > "$SCRATCH/preferences.js" <<'MACISLAND_PREFERENCES_JS'
 ObjC.import('Foundation');
 ObjC.import('CoreFoundation');
@@ -66,7 +66,7 @@ function run(args) {
     function storedValue() {
         // Read the exact preference plist through Foundation. A missing
         // file or not-yet-created Preferences subdirectory is normal on a
-        // fresh profile, while permission or parse errors must stop backup.
+        // fresh profile, while permission or parse errors must stop installation.
         var files = $.NSFileManager.defaultManager;
         var ancestor = storedFile.stringByDeletingLastPathComponent;
         while (!files.fileExistsAtPath(ancestor)) {
@@ -134,37 +134,21 @@ MACISLAND_PREFERENCES_JS
 
 # Stage loader and installer scripts up front so --uninstall can cleanly detach
 # providers using the current loader even without developer tools installed.
-cat > "$SCRATCH/loader.py" <<'MACISLAND_LOADER_PY'
-"""Inject the Dynamic Island interposer into MenuBarAgent and keep it applied."""
+cat > "$SCRATCH/mi_processes.py" <<'MACISLAND_MI_PROCESSES_PY'
+"""Read-only host, executable and process inspection for MacIsland."""
 
-import argparse
-from contextlib import contextmanager
-from dataclasses import dataclass
-import fcntl
 import json
 import os
 from pathlib import Path
 import re
-import select
-import signal
-import stat
 import struct
 import subprocess
 import sys
 import tempfile
-import time
 from typing import Any, Dict, List, Optional, Tuple
-
 
 LAUNCHCTL = "/bin/launchctl"
 SERVICE = f"gui/{os.getuid()}/com.apple.MenuBarAgent"
-ENVIRONMENT_KEY = "DYLD_INSERT_LIBRARIES"
-LIBRARY = str(Path.home() / "Library/MacIsland/island.dylib")
-ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
-ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
-# Single source of truth for verified OS builds. Every native hook resolves
-# symbols and verifies layouts at runtime; this list gates checked builds.
-SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g", "26D5036l")
 MENUBAR_EXE = "/System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
 MUSIC_EXE = "/System/Library/CoreServices/MediaRemoteUIService.app/Contents/MacOS/MediaRemoteUIService"
 CLOCK_EXE = "/System/Library/CoreServices/ClockAngel.app/Contents/MacOS/ClockAngel"
@@ -175,104 +159,9 @@ FACETIME_EXE = "/System/Library/CoreServices/MacInCallService.app/Contents/MacOS
 CPU_TYPE_ARM64 = 0x0100000C
 CPU_TYPE_X86_64 = 0x01000007
 ARM64E_SUBTYPES = {2: "arm64e", 12: "arm64e.x1"}
-AUDIT_FLAG_NAME = "scene-audit.enabled"
-AUDIT_LOG_NAME = "scene-audit.jsonl"
-DEFAULT_NOTCH_CLEARANCE = 12.0
-TARGET_EXPANDED_WING_CONTENT = 52.0
-AIRDROP_CARD_WIDTH = 274.0
-AIRDROP_SHOULDER_SPAN = 54.0
-AIRDROP_OBSTRUCTION_CLEARANCE = 16.0
-# Readiness is read through a fresh debugger attachment. Wait progressively,
-# rather than attaching repeatedly while the provider's main queue is busy.
-PROVIDER_READY_DELAYS = (0.15, 0.35, 0.75, 1.5, 2.5)
-# Automatic reapplication budget per component. A patch that makes a service
-# crash repeatedly must not turn into an endless restart loop.
-REAPPLY_LIMIT = 3
-# LLDB bounds each injected call itself (-t, microseconds) and then restores the
-# thread. The outer limit only catches an LLDB that hangs; it must stay far
-# above attach time on a loaded system, because killing LLDB while a call is in
-# flight leaves the hijacked thread returning into the executable's entry
-# point (LLDB's call return address), which re-runs main() inside the provider.
-PROVIDER_EXPR_TIMEOUT_US = 10_000_000
-PROVIDER_LLDB_TIMEOUT = 180
-# Results of an injected call that never reached the provider library's function.
-CALL_NO_SYMBOL = -100
-CALL_NOT_LOADED = -101
 # Automatic provider attaches wait while the 1-minute load average exceeds
 # this many runnable threads per CPU (indexing right after an OS update).
 HIGH_LOAD_PER_CPU = 2.0
-# AirDropUI and MacInCallService start only when someone AirDrops to this Mac
-# or calls it, and the prompt they show is what the user is about to click.
-# Each provider attach stops the process for seconds (two attaches per patch),
-# so a fresh on-demand provider is left alone until it has run this long.
-ON_DEMAND_SETTLE_SECONDS = 120
-REAPPLY_WINDOW = 15 * 60
-WATCH_LOG_PREDICATE = (
-    'process == "MenuBarAgent" AND subsystem == "com.apple.FrontBoard" '
-    'AND eventMessage CONTAINS "Client process connected"'
-)
-WATCH_FALLBACK_INTERVAL = 30.0
-WATCH_DEBOUNCE = 0.2
-
-
-@dataclass(frozen=True)
-class ProviderSpec:
-    name: str
-    executable: str
-    bundle: str
-    pid_getter_name: str
-    launch_on_install: bool = False
-    restart_on_stop: bool = False
-    stop_notice: Optional[str] = None
-    library_name: str = "notch-music.dylib"
-    container_bundle: Optional[str] = None
-    on_demand: bool = False
-
-
-PROVIDERS = (
-    ProviderSpec(
-        "music", MUSIC_EXE, "com.apple.MediaRemoteUIService", "music_pid",
-        launch_on_install=True,
-    ),
-    ProviderSpec(
-        "clock", CLOCK_EXE, "com.apple.ClockAngel", "clock_pid",
-        launch_on_install=True,
-        restart_on_stop=True,
-    ),
-    ProviderSpec(
-        "spotlight", SPOTLIGHT_EXE, "com.apple.campo", "spotlight_pid",
-        stop_notice="Stopped patched Spotlight",
-    ),
-    ProviderSpec(
-        "banner", CONTROLCENTER_EXE, "com.apple.controlcenter", "banner_pid",
-    ),
-    ProviderSpec(
-        "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
-        on_demand=True,
-    ),
-    ProviderSpec(
-        "facetime", FACETIME_EXE, "com.apple.InCallService", "facetime_pid",
-        library_name="notch-call.dylib",
-        container_bundle="com.apple.InCallService",
-        on_demand=True,
-    ),
-)
-MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
-PROVIDER_LOG_TOKENS = (
-    ("MediaRemoteUIService", "music"),
-    ("ClockAngel", "clock"),
-    ("com.apple.campo", "spotlight"),
-    ("Siri AI", "spotlight"),
-    ("com.apple.controlcenter", "banner"),
-    ("com.apple.sharing.airdropui", "airdrop"),
-    ("AirDropUI", "airdrop"),
-    ("com.apple.InCallService", "facetime"),
-    ("MacInCallService", "facetime"),
-)
-
-
-class TaintedProviderError(RuntimeError):
-    """LLDB was killed while it may have been running code inside a provider."""
 
 
 def system_overloaded(load=None, cpus=None):
@@ -286,88 +175,8 @@ def system_overloaded(load=None, cpus=None):
     return load > HIGH_LOAD_PER_CPU * cpus
 
 
-def log(message, *, error=False):
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[{stamp}] {message}", file=sys.stderr if error else sys.stdout, flush=True)
-
-
-def state_path():
-    return Path(LIBRARY).with_name("loader-state.json")
-
-
-def load_state():
-    try:
-        value = json.loads(state_path().read_text())
-    except (OSError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
-
-
-def save_state(state):
-    path = state_path()
-    temporary = path.with_name(path.name + ".next")
-    temporary.write_text(json.dumps(state, sort_keys=True))
-    temporary.replace(path)
-
-
 def current_build():
     return subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
-
-
-def allow_unverified_path():
-    return Path(LIBRARY).with_name(ALLOW_UNVERIFIED_FILE_NAME)
-
-
-def is_private_to_user(info, is_expected_type):
-    """Whether an lstat result is ours, of the expected type, and not shared-writable."""
-    return is_expected_type(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
-
-
-def has_persisted_allow_unverified():
-    try:
-        info = allow_unverified_path().lstat()
-    except OSError:
-        return False
-    return is_private_to_user(info, stat.S_ISREG)
-
-
-def unverified_build_source(env=None):
-    source = os.environ if env is None else env
-    if ALLOW_UNVERIFIED_ENV in source:
-        value = source.get(ALLOW_UNVERIFIED_ENV, "").strip().lower()
-        return "env" if value in ("1", "true", "yes") else None
-    return "persisted" if has_persisted_allow_unverified() else None
-
-
-def allow_unverified_build(env=None):
-    return unverified_build_source(env=env) is not None
-
-
-def unverified_build_reason():
-    source = unverified_build_source()
-    if source == "env":
-        return f"{ALLOW_UNVERIFIED_ENV} is enabled"
-    if source == "persisted":
-        return "persisted unverified-build setting is enabled"
-    return None
-
-
-def format_unverified_status(source=None):
-    active = unverified_build_source() if source is None else source
-    if active == "env":
-        return f"unverified; allowed by {ALLOW_UNVERIFIED_ENV}"
-    if active == "persisted":
-        return "unverified; allowed by persisted install setting"
-    return "unsupported"
-
-
-def is_supported_build(build=None):
-    return (current_build() if build is None else build) in SUPPORTED_BUILDS
-
-
-def format_supported_builds_header():
-    builds = ", ".join(json.dumps(build) for build in SUPPORTED_BUILDS)
-    return f"#pragma once\n#define MACISLAND_SUPPORTED_BUILDS_LIST {builds}\n"
 
 
 def _arch_name_for_cpu(cpu_type, cpu_subtype):
@@ -459,6 +268,7 @@ def detect_executable_arch(executable=MENUBAR_EXE):
         best = probe_best_slice(exe_path)
         if best is not None:
             cpu_type, cpu_subtype = best
+            cpu_subtype &= 0xFFFFFF
             return {
                 "arch": _arch_name_for_cpu(cpu_type, cpu_subtype),
                 "supported": cpu_type == CPU_TYPE_ARM64 and cpu_subtype in ARM64E_SUBTYPES,
@@ -478,44 +288,12 @@ def detect_executable_arch(executable=MENUBAR_EXE):
             "source": "macho_header",
         }
     return {
-        "arch": "arm64e",
-        "supported": True,
-        "cpu_subtype": 2,
+        "arch": "unknown",
+        "supported": False,
+        "cpu_subtype": None,
         "available_slices": available,
-        "source": "fallback",
+        "source": "ambiguous" if len(arm64e_slices) > 1 else "unsupported",
     }
-
-
-def installed_library_arches(target_arch=None):
-    # type: (Optional[str]) -> Dict[str, Any]
-    slices = {}
-    for key, name in (("island", None), ("provider", "notch-music.dylib"), ("call", "notch-call.dylib")):
-        path = Path(LIBRARY).with_name(name) if name else Path(LIBRARY)
-        slices[key] = macho_slices(path) if path.is_file() else []
-    mismatch = bool(target_arch) and any(found and target_arch not in found for found in slices.values())
-    return {**slices, "mismatch": mismatch}
-
-
-def require_supported_build():
-    build = current_build()
-    if is_supported_build(build):
-        return build
-    reason = unverified_build_reason()
-    if reason:
-        log(f"OS build {build} is unverified; continuing because {reason}", error=True)
-        return build
-    raise RuntimeError(
-        f"Unsupported OS build {build} (supported: {', '.join(SUPPORTED_BUILDS)}); "
-        f"services left unchanged (set {ALLOW_UNVERIFIED_ENV}=1 or install with --allow-unverified)")
-
-
-def require_trusted_library(library):
-    """Refuse to inject code from a shared-writable or redirected install path."""
-    for path, expected in ((library.parent, stat.S_ISDIR), (library, stat.S_ISREG)):
-        if not is_private_to_user(path.lstat(), expected):
-            raise RuntimeError(
-                f"{path} must be owned by the current user, not be a symbolic link, "
-                "and not be group- or world-writable")
 
 
 def find_lldb(*, required=True):
@@ -565,11 +343,6 @@ def parse_sip_status(raw_output=None):
         "filesystem_protected": True,
         "raw": text,
     }
-
-
-def sip_allows_debugging(raw_output=None):
-    # type: (Optional[str]) -> bool
-    return bool(parse_sip_status(raw_output)["allows_debugging"])
 
 
 def check_debug_access():
@@ -727,15 +500,6 @@ def process_age(pid):
         return None
 
 
-def provider_settling(spec, pid):
-    """True while an on-demand provider may still be showing its first prompt."""
-    if not spec.on_demand or not pid:
-        return False
-    age = process_age(pid)
-    # An unreadable age usually means the provider just exited; never attach blind.
-    return age is None or age < ON_DEMAND_SETTLE_SECONDS
-
-
 def is_traced(pid):
     try:
         flags = subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "flags="], text=True).strip()
@@ -770,117 +534,6 @@ def menu_bar_agent_pid():
     return int(match.group(1)) if match else None
 
 
-@contextmanager
-def temporary_launch_environment(library_path):
-    domain = subprocess.check_output(
-        [LAUNCHCTL, "print", f"gui/{os.getuid()}"], text=True
-    )
-    environment = re.search(
-        r"^\tenvironment = \{\n(.*?)^\t\}", domain, re.MULTILINE | re.DOTALL
-    )
-    if environment is None:
-        raise RuntimeError("Cannot establish prior launch environment")
-    prior = re.search(
-        rf"^\t\t{re.escape(ENVIRONMENT_KEY)} => (.*)$",
-        environment.group(1), re.MULTILINE,
-    )
-    old_value = prior.group(1) if prior else None
-    library_str = str(library_path)
-    if old_value:
-        entries = old_value.split(":")
-        value = old_value if library_str in entries else f"{old_value}:{library_str}"
-    else:
-        value = library_str
-    try:
-        subprocess.run([LAUNCHCTL, "setenv", ENVIRONMENT_KEY, value], check=True)
-        yield
-    finally:
-        restore = (["unsetenv", ENVIRONMENT_KEY] if old_value is None else
-                   ["setenv", ENVIRONMENT_KEY, old_value])
-        subprocess.run([LAUNCHCTL, *restore], check=True)
-        print("Prior launch environment restored", flush=True)
-
-
-def legacy_main(library_path):
-    """Restart through the launch environment. The caller holds loader.lock."""
-    previous_pid = menu_bar_agent_pid()
-    with temporary_launch_environment(library_path.as_posix()):
-        subprocess.run([LAUNCHCTL, "kickstart", "-k", SERVICE], check=True)
-    for _ in range(100):
-        current_pid = menu_bar_agent_pid()
-        if (current_pid and current_pid != previous_pid
-                and is_library_mapped(current_pid, library_path, timeout=20)):
-            print(f"MenuBarAgent started: {current_pid}", flush=True)
-            return current_pid
-        time.sleep(0.1)
-    raise RuntimeError("MenuBarAgent did not report a verified patched PID")
-
-
-def current_boot_arguments():
-    # NVRAM describes the next boot; kern.bootargs describes this process's OS.
-    return subprocess.check_output(
-        ["/usr/sbin/sysctl", "-n", "kern.bootargs"], text=True
-    ).strip()
-
-
-def amfi_globally_disabled():
-    return any(
-        token.startswith("amfi_get_out_of_my_way=")
-        and token.split("=", 1)[1] in ("1", "0x1")
-        for token in current_boot_arguments().split()
-    )
-
-
-def debugger_load(service, library_path, lldb, *, timeout=30):
-    """Request a suspended launch, attach briefly, and verify the loaded library."""
-    if any(c in str(library_path) for c in "\n\r\0"):
-        raise ValueError("Invalid library path")
-    launched = False
-    try:
-        # Like the installed loader, stage the variable only until launchd has
-        # spawned the target. Restore it before waiting for debugger attachment.
-        # kickstart -s works as the service owner; launchctl debug needs root.
-        with temporary_launch_environment(library_path):
-            result = subprocess.run(
-                [LAUNCHCTL, "kickstart", "-k", "-p", "-s", service], check=True,
-                capture_output=True, text=True, timeout=timeout,
-            )
-            launched = True
-        pid = int(result.stdout.strip())
-        with tempfile.TemporaryDirectory(prefix="macisland-debugger-") as scratch:
-            # Attach to the requested suspended launch and detach to resume it.
-            # Startup timing can vary; verify the mapping rather than assume
-            # attachment occurred before dyld. No debugger remains running.
-            result = subprocess.run(
-                [lldb, "--no-lldbinit", "--batch", "--attach-pid", str(pid),
-                 "--one-line-before-file",
-                 f"settings set symbols.clang-modules-cache-path {scratch}/modules",
-                 "--one-line", "process detach"],
-                check=True, capture_output=True, text=True, timeout=timeout,
-            )
-            print(result.stdout, end="", flush=True)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if is_library_mapped(pid, library_path, timeout=timeout):
-                print(f"Verified injected library in PID {pid}", flush=True)
-                return pid
-            time.sleep(0.2)
-        raise RuntimeError("Process started but injected library was not verified")
-    except BaseException:
-        if launched:
-            # No persistent launch overrides exist. Restart normally if attach
-            # or loading failed, rather than leave a suspended system service.
-            subprocess.run(
-                [LAUNCHCTL, "kill", "SIGKILL", service],
-                capture_output=True, timeout=timeout,
-            )
-            subprocess.run(
-                [LAUNCHCTL, "kickstart", service],
-                capture_output=True, timeout=timeout,
-            )
-        raise
-
-
 def provider_pid(executable):
     result = subprocess.run(
         ["/usr/bin/pgrep", "-u", str(os.getuid()), "-x", Path(executable).name],
@@ -905,369 +558,94 @@ def provider_pid(executable):
     if len(verified) > 1:
         raise RuntimeError(f"Multiple {Path(executable).name} instances are active: {', '.join(verified)}")
     return verified[0]
+MACISLAND_MI_PROCESSES_PY
+
+cat > "$SCRATCH/mi_state.py" <<'MACISLAND_MI_STATE_PY'
+"""Loader state persistence and per-component retry limits."""
+
+import hashlib
+import json
+import plistlib
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+# Automatic reapplication budget per component. A patch that makes a service
+# crash repeatedly must not turn into an endless restart loop.
+REAPPLY_LIMIT = 3
+REAPPLY_WINDOW = 15 * 60
 
 
-def music_pid():
-    return provider_pid(MUSIC_EXE)
+def log(message, *, error=False):
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{stamp}] {message}", file=sys.stderr if error else sys.stdout, flush=True)
 
 
-def clock_pid():
-    return provider_pid(CLOCK_EXE)
+def file_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def spotlight_pid():
-    return provider_pid(SPOTLIGHT_EXE)
-
-
-def banner_pid():
-    return provider_pid(CONTROLCENTER_EXE)
-
-
-def airdrop_pid():
-    return provider_pid(AIRDROP_EXE)
-
-
-def facetime_pid():
-    return provider_pid(FACETIME_EXE)
-
-
-def provider_pid_getter(spec):
-    return globals()[spec.pid_getter_name]
-
-
-def provider_identity(spec):
-    """Identity of the running provider, or None if it is absent or ambiguous."""
-    try:
-        return process_identity(provider_pid_getter(spec)())
-    except Exception:
-        return None
-
-
-def open_provider(spec, *, check):
-    subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle], check=check, timeout=15)
-
-
-def wait_for_provider_exit(pid, get_pid):
-    """Wait up to five seconds for ``pid`` to stop being the active provider."""
-    for _ in range(50):
-        if get_pid() != pid:
-            return True
-        time.sleep(0.1)
-    return False
-
-
-def provider_library(base_library, spec):
-    return Path(base_library).with_name(spec.library_name)
-
-
-def provider_container_library(spec):
-    if not spec.container_bundle:
-        return None
-    return (
-        Path.home()
-        / "Library/Containers"
-        / spec.container_bundle
-        / "Data/Library/MacIsland"
-        / spec.library_name
-    )
-
-
-def stage_provider_library(spec, library):
-    """Mirror a trusted provider dylib into a sandboxed app's container if needed."""
-    target = provider_container_library(spec)
-    if target is None:
-        return library
-    container_lib_dir = target.parent.parent
-    info = container_lib_dir.lstat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-        raise RuntimeError(f"Unexpected sandbox container directory: {container_lib_dir}")
-    target_dir = target.parent
-    if target_dir.exists() or target_dir.is_symlink():
-        if not is_private_to_user(target_dir.lstat(), stat.S_ISDIR):
-            raise RuntimeError(f"Untrusted container library directory: {target_dir}")
-    else:
-        target_dir.mkdir(mode=0o700)
-        target_dir.chmod(0o700)
-    source_bytes = library.read_bytes()
-    needs_write = True
-    if target.exists() and not target.is_symlink():
-        t_info = target.lstat()
-        if (
-            is_private_to_user(t_info, stat.S_ISREG)
-            and t_info.st_size == len(source_bytes)
-            and target.read_bytes() == source_bytes
-        ):
-            needs_write = False
-    if needs_write:
-        staged = target.with_name(target.name + ".next")
-        staged.unlink(missing_ok=True)
-        try:
-            fd = os.open(str(staged), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
-            try:
-                os.write(fd, source_bytes)
-            finally:
-                os.close(fd)
-            staged.chmod(0o755)
-            staged.replace(target)
-        finally:
-            staged.unlink(missing_ok=True)
-    require_trusted_library(target)
-    return target
-
-
-def available_provider_pid(pid, get_pid):
-    if get_pid() != pid:
-        raise RuntimeError("The UI provider restarted")
-    if is_traced(pid):
-        raise RuntimeError("The UI provider is already being debugged")
-
-
-def stop_managed_provider(library, get_pid, extra_libraries=()):
-    """Unmap our old provider code before replacing it or restoring a backup."""
-    pid = get_pid()
-    if pid is None:
+def owns_call_copy(path, receipt):
+    if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
         return False
-    try:
-        mapped = subprocess.check_output(["/usr/bin/vmmap", "-w", pid], text=True, timeout=20)
-    except subprocess.CalledProcessError:
-        if get_pid() != pid:
+    if receipt.get("version") == 1:
+        # v1 staged the library on demand, sometimes from an earlier release.
+        if "notch-call.dylib" not in receipt["files"]:
             return False
-        raise
-    candidates = [library, *(lib for lib in extra_libraries if lib is not None)]
-    if not any(has_library_mapping(mapped, candidate) for candidate in candidates):
-        return False
-    available_provider_pid(pid, get_pid)
+        data = path.read_bytes()
+        return data.startswith(b"\xcf\xfa\xed\xfe") and all(marker in data for marker in
+            (b"@rpath/notch-call.dylib", b"_mi_facetime_enable", b"_mi_facetime_status"))
+    return file_digest(path) in receipt.get("call_copy_digests", [])
+
+
+def check_call_destination(path, source):
+    if path.is_symlink():
+        raise RuntimeError("Refusing to change a symlink in the call container")
+    receipt = source.parent / "installation.plist"
+    state = plistlib.loads(receipt.read_bytes()) if receipt.is_file() else {}
+    if state and not state.get("call_copy_digests"):
+        raise RuntimeError("Call container is managed outside this installation")
+    if path.exists() and not owns_call_copy(path, state):
+        raise RuntimeError("Leaving an unmanaged call container file untouched")
+
+
+def read_state(path):
     try:
-        os.kill(int(pid), 15)
-    except ProcessLookupError:
-        return True
-    if not wait_for_provider_exit(pid, get_pid):
-        raise RuntimeError("The old UI provider is still running")
-    return True
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
-def stop_all_providers(library):
-    stopped = []
-    for spec in PROVIDERS:
-        container_lib = provider_container_library(spec)
-        extras = (container_lib,) if container_lib is not None else ()
-        if stop_managed_provider(provider_library(library, spec), provider_pid_getter(spec), extra_libraries=extras):
-            stopped.append(spec.name)
-            if spec.restart_on_stop:
-                open_provider(spec, check=False)
-    return stopped
-
-
-def launch_provider(spec):
-    """Start an on-demand provider and return its PID."""
-    get_pid = provider_pid_getter(spec)
-    open_provider(spec, check=True)
-    for _ in range(50):
-        pid = get_pid()
-        if pid:
-            return pid
-        time.sleep(0.1)
-    raise RuntimeError(f"The native {spec.name} UI provider did not start")
-
-
-def provider_call_expression(library, symbol, *, load, allow_unverified):
-    """Build the LLDB expression that calls ``symbol`` from ``library`` in a provider.
-
-    It evaluates to the symbol's return code, CALL_NOT_LOADED or CALL_NO_SYMBOL.
-    """
-    # Encode the filesystem bytes, including spaces and quotes, as a C literal.
-    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(library)) + '"'
-    # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
-    # with explicit LLDB call-result casts avoid compiling @import Darwin against
-    # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
-    expr = f'void *h = (void *)dlopen({path}, 0x12); bool resident = h != 0; '
-    if load:
-        expr += f'if (!h) h = (void *)dlopen({path}, 0x6); '
-        if allow_unverified:
-            expr += (
-                'void (*allow_fn)(int) = h ? (void(*)(int))(void *)dlsym(h, "mi_set_allow_unverified_build") : 0; '
-                'if (allow_fn) allow_fn(1); '
-            )
-    return expr + (
-        f'int (*fn)(void) = h ? (int(*)(void))(void *)dlsym(h, "{symbol}") : 0; '
-        f'int rc = !h ? {CALL_NOT_LOADED} : (fn ? fn() : {CALL_NO_SYMBOL}); '
-        'if (resident) (int)dlclose(h); (int)rc')
-
-
-def lldb_failure_detail(result):
-    """The most useful text LLDB left behind after a failed expression."""
-    detail = result.stderr.strip()
-    if detail:
-        return detail
-    errors = [line.strip() for line in result.stdout.splitlines() if "error:" in line]
-    if errors:
-        return "; ".join(errors)
-    output = result.stdout.strip()
-    return output.splitlines()[-1] if output else ""
-
-
-def call_in_provider(spec, pid, lldb, symbol, expression, *, module_cache):
-    """Attach to the provider, evaluate ``expression`` and return its integer result."""
-    available_provider_pid(pid, provider_pid_getter(spec))
+def write_entry(path, data, mode):
+    """Publish a complete file without reusing or deleting another writer's staging name."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", delete=False)
+    staged = Path(handle.name)
     try:
-        result = subprocess.run(
-            [lldb, "--no-lldbinit", "--batch", "--attach-pid", pid,
-             "-O", f"settings set symbols.clang-modules-cache-path {module_cache}",
-             "-o", f"expr -a true -t {PROVIDER_EXPR_TIMEOUT_US} -l objc++ -- " + expression,
-             "-o", "process detach"], capture_output=True, text=True,
-            timeout=PROVIDER_LLDB_TIMEOUT,
-        )
-    except subprocess.TimeoutExpired as error:
-        raise TaintedProviderError(
-            f"LLDB did not finish {symbol} in the {spec.name} UI provider within "
-            f"{PROVIDER_LLDB_TIMEOUT} s") from error
-    match = re.search(r"^\(int\) \$\d+ = (-?\d+)$", result.stdout, re.MULTILINE)
-    if result.returncode or not match:
-        raise RuntimeError(
-            f"Could not verify {symbol} in the {spec.name} UI provider: {lldb_failure_detail(result)}")
-    return int(match.group(1))
+        with handle:
+            handle.write(data)
+        staged.chmod(mode)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
 
 
-def prepare_provider(spec, library, lldb, *, launch):
-    """Install an optional native layout and verify its witness hook."""
-    name = spec.name
-    if not library.is_file():
-        return None
-    require_supported_build()
-    require_trusted_library(library)
-    pid = provider_pid_getter(spec)()
-    if pid is None and launch:
-        pid = launch_provider(spec)
-    if pid is None:
-        return None
-    if not lldb:
-        raise RuntimeError(f"LLDB is required for the native {name} layout")
-
-    load_library = stage_provider_library(spec, library)
-    allow_unverified = allow_unverified_build()
-    with tempfile.TemporaryDirectory(prefix=f"macisland-{name}-") as scratch:
-        def invoke(symbol, *, load):
-            expression = provider_call_expression(
-                load_library, symbol, load=load, allow_unverified=allow_unverified)
-            return call_in_provider(spec, pid, lldb, symbol, expression, module_cache=f"{scratch}/modules")
-
-        enable_symbol = f"mi_{name}_enable"
-        rc = invoke(enable_symbol, load=True)
-        if rc == CALL_NOT_LOADED:
-            raise RuntimeError(f"Could not load {library.name} into the {name} UI provider")
-        if rc == CALL_NO_SYMBOL:
-            raise RuntimeError(
-                f"Symbol {enable_symbol} is missing in the {name} UI provider "
-                "(an older library may still be mapped)")
-        if rc != 0:
-            raise RuntimeError(f"The {name} UI provider rejected the build or bundle")
-        # Installation runs on the target's main queue after LLDB detaches.
-        # At login that queue can be busy; 0 means it has not run yet.
-        state = 0
-        for delay in PROVIDER_READY_DELAYS:
-            time.sleep(delay)
-            state = invoke(f"mi_{name}_status", load=False)
-            if state == 1:
-                print(f"Verified native {name} layout in PID {pid}", flush=True)
-                return pid
-            if state < 0:
-                break
-        raise RuntimeError(f"The {name} provider did not accept its native layout (state {state})")
-
-
-def restart_tainted_provider(spec, pid):
-    """Replace a provider whose thread state LLDB may have left inconsistent.
-
-    Nothing about such a process can be trusted (ControlCenter kept running
-    with a second NSApplicationMain on its main thread and dropped its hot-key
-    handlers), so it is killed outright and relaunched clean.
-    """
-    get_pid = provider_pid_getter(spec)
-    if not pid or get_pid() != pid:
-        return False
-    try:
-        os.kill(int(pid), signal.SIGKILL)
-    except ProcessLookupError:
-        return False
-    wait_for_provider_exit(pid, get_pid)
-    if spec.restart_on_stop:
-        open_provider(spec, check=False)
-    return True
-
-
-def prepare_spec_safely(spec, library, lldb, *, launch):
-    """Optional provider layouts must never prevent the island from loading."""
-    try:
-        return prepare_provider(spec, library, lldb, launch=launch)
-    except TaintedProviderError as error:
-        pid = provider_pid_getter(spec)()
-        restarted = restart_tainted_provider(spec, pid)
-        log(f"Native {spec.name} setup aborted: {error}; "
-            + ("restarted the provider so it runs unmodified" if restarted else "provider already exited"),
-            error=True)
-        return None
-    except Exception as error:
-        log(f"Native {spec.name} setup skipped: {error}", error=True)
-        return None
-
-
-def inject(state, *, force_debugger=False, only_unpatched_providers=False, launch_music=True,
-           skip_providers=False):
-    """Apply the island (required), then the provider layouts (optional).
-
-    The caller holds loader.lock. Records what was patched in ``state``.
-    """
-    require_supported_build()
-    library_path = Path(LIBRARY)
-    if not library_path.is_file():
-        raise RuntimeError("Missing island.dylib; service unchanged")
-    require_trusted_library(library_path)
-    legacy = amfi_globally_disabled() and not force_debugger
-    lldb = find_lldb(required=not legacy)
-    if not legacy:
-        if not sip_allows_debugging():
-            raise RuntimeError(
-                "This loader requires SIP debugging disabled "
-                "(csrutil enable --without debug or csrutil disable)"
-            )
-    pid = menu_bar_agent_pid()
-    if pid and is_traced(pid):
-        raise RuntimeError("MenuBarAgent is being debugged; leave it unchanged")
-
-    # Restore the island first. At login every provider attach competes with
-    # the rest of the session for CPU, and a slow or failing optional provider
-    # must not hold back the notch itself.
-    if legacy:
-        new_pid = legacy_main(library_path)
-    else:
-        new_pid = debugger_load(SERVICE, library_path.resolve(), lldb)
-    state["menubar"] = process_identity(new_pid)
-
-    if skip_providers:
-        return new_pid
-    for spec in PROVIDERS:
-        spec_lib = provider_library(library_path, spec)
-        get_pid = provider_pid_getter(spec)
-        current_id = process_identity(get_pid()) if only_unpatched_providers else None
-        if only_unpatched_providers and current_id and current_id == state.get(spec.name):
-            state[spec.name] = current_id
-        elif spec.on_demand and provider_settling(spec, get_pid()):
-            # Left unrecorded, so the watcher patches it once it is idle.
-            state.pop(spec.name, None)
-        else:
-            launch = launch_music if spec.launch_on_install else False
-            patched = prepare_spec_safely(spec, spec_lib, lldb, launch=launch)
-            state[spec.name] = process_identity(patched)
-    return new_pid
+def write_state(path, state):
+    write_entry(path, json.dumps(state, sort_keys=True).encode(), 0o600)
 
 
 def recent_attempts(state, name, now):
-    return [t for t in state.get(f"{name}_attempts", [])
+    attempts = state.get(f"{name}_attempts")
+    if not isinstance(attempts, list):
+        return []
+    return [t for t in attempts
             if isinstance(t, (int, float)) and 0 <= now - t < REAPPLY_WINDOW]
 
 
-def paused_components(state, now):
-    return [name for name in MANAGED_COMPONENTS
+def paused_components(state, now, components):
+    return [name for name in components
             if state.get(f"{name}_paused") and len(recent_attempts(state, name, now)) >= REAPPLY_LIMIT]
 
 
@@ -1297,142 +675,35 @@ def take_attempt(state, name, now=None):
     recent.append(now)
     state[f"{name}_attempts"] = recent
     return True
+MACISLAND_MI_STATE_PY
 
+cat > "$SCRATCH/mi_watch.py" <<'MACISLAND_MI_WATCH_PY'
+"""Watch FrontBoard events with bounded bursts and an independent fallback."""
 
-def ensure(*, wait=False):
-    """Periodic check: reapply only to service instances not yet patched."""
-    library_path = Path(LIBRARY)
-    if not library_path.is_file():
-        return
-    with (library_path.parent / "loader.lock").open("a") as lock:
-        flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            fcntl.flock(lock, flags)
-        except BlockingIOError:
-            return  # An install, removal or another loader is running.
-        state = load_state()
-        before = json.dumps(state, sort_keys=True)
-        try:
-            ensure_locked(library_path, state)
-        finally:
-            if json.dumps(state, sort_keys=True) != before:
-                save_state(state)
+import os
+import select
+import signal
+import subprocess
+import time
+from typing import Optional
 
-
-def automatic_patching_allowed(state):
-    """Check the OS build, logging each unsupported or unverified build only once."""
-    build = current_build()
-    if is_supported_build(build):
-        state.pop("unsupported_build", None)
-        state.pop("unverified_build", None)
-        return True
-    reason = unverified_build_reason()
-    if reason is None:
-        if state.get("unsupported_build") != build:
-            log(f"Unsupported OS build {build}; automatic patching paused", error=True)
-            state["unsupported_build"] = build
-        return False
-    state.pop("unsupported_build", None)
-    if state.get("unverified_build") != build:
-        log(f"OS build {build} is unverified; continuing because {reason}", error=True)
-        state["unverified_build"] = build
-    return True
-
-
-def ensure_locked(library_path, state):
-    if not automatic_patching_allowed(state):
-        return
-
-    now = time.time()
-    for component in MANAGED_COMPONENTS:
-        prune_expired_attempts(state, component, now=now)
-    # The island itself never waits: it is a short attach without injected
-    # code. Provider attaches run code in the target and wait for a quiet
-    # system instead of spending their attempts on timeouts.
-    overloaded = system_overloaded()
-    if overloaded:
-        if not state.get("load_deferred"):
-            log("System is under heavy load; deferring UI provider patches until it settles")
-            state["load_deferred"] = True
-    else:
-        state.pop("load_deferred", None)
-    menubar = process_identity(menu_bar_agent_pid())
-    if menubar and menubar != state.get("menubar"):
-        if take_attempt(state, "menubar", now=now):
-            log(f"MenuBarAgent {menubar} is not patched; applying")
-            try:
-                if overloaded:
-                    inject(state, only_unpatched_providers=True, launch_music=False, skip_providers=True)
-                else:
-                    inject(state, only_unpatched_providers=True, launch_music=False)
-            except Exception as error:
-                log(f"MenuBarAgent patch failed: {error}", error=True)
-        return
-    if overloaded:
-        return
-    for spec in PROVIDERS:
-        spec_lib = provider_library(library_path, spec)
-        if not spec_lib.is_file():
-            continue
-        try:
-            provider = provider_pid_getter(spec)()
-            identity = process_identity(provider)
-        except Exception:
-            continue
-        # Optional providers start on demand; do not launch them here.
-        if not identity or identity == state.get(spec.name):
-            continue
-        if provider_settling(spec, provider):
-            if state.get(f"{spec.name}_settling") != identity:
-                log(f"{spec.name.capitalize()} UI provider {identity} just started for a user prompt; "
-                    f"patching it after {ON_DEMAND_SETTLE_SECONDS} s")
-                state[f"{spec.name}_settling"] = identity
-            continue
-        state.pop(f"{spec.name}_settling", None)
-        if not take_attempt(state, spec.name, now=now):
-            continue
-        log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
-        lldb = find_lldb(required=False)
-        pid = prepare_spec_safely(spec, spec_lib, lldb, launch=False)
-        state[spec.name] = process_identity(pid)
-
-
-def selected_loader(globally_disabled, force_debugger):
-    return "legacy" if globally_disabled and not force_debugger else "debugger"
-
-
-def instance_report(state, name, identity):
-    return {
-        "identity": identity,
-        "matches_last_recorded": bool(identity) and identity == state.get(name),
-    }
-
-
-def print_instance(label, info):
-    print(f"{label}: {info['identity'] or 'not running'}; "
-          f"matches last recorded instance: {info['matches_last_recorded']}")
-
-
-def print_paused_components(names):
-    for name in names:
-        print(f"Automatic {name} reapplication paused after repeated attempts")
-
-
-def print_status(force_debugger):
-    state = load_state()
-    now = time.time()
-    build = current_build()
-    globally_disabled = amfi_globally_disabled()
-    build_status = "supported" if is_supported_build(build) else format_unverified_status()
-    print(f"OS build: {build} ({build_status})")
-    print(f"AMFI-disable boot flag active: {globally_disabled}")
-    print(f"Selected loader: {selected_loader(globally_disabled, force_debugger)}")
-    print(f"Debugger: {find_lldb(required=False) or 'not found'}")
-    print_instance("MenuBarAgent", instance_report(state, "menubar", process_identity(menu_bar_agent_pid())))
-    for spec in PROVIDERS:
-        print_instance(f"{spec.name.capitalize()} UI provider",
-                       instance_report(state, spec.name, provider_identity(spec)))
-    print_paused_components(paused_components(state, now))
+WATCH_LOG_PREDICATE = (
+    'process == "MenuBarAgent" AND subsystem == "com.apple.FrontBoard" '
+    'AND eventMessage CONTAINS "Client process connected"'
+)
+WATCH_FALLBACK_INTERVAL = 30.0
+WATCH_DEBOUNCE = 0.2
+PROVIDER_LOG_TOKENS = (
+    ("MediaRemoteUIService", "music"),
+    ("ClockAngel", "clock"),
+    ("com.apple.campo", "spotlight"),
+    ("Siri AI", "spotlight"),
+    ("com.apple.controlcenter", "banner"),
+    ("com.apple.sharing.airdropui", "airdrop"),
+    ("AirDropUI", "airdrop"),
+    ("com.apple.InCallService", "facetime"),
+    ("MacInCallService", "facetime"),
+)
 
 
 def parse_connected_provider(line):
@@ -1447,32 +718,50 @@ def open_provider_log_stream():
     try:
         return subprocess.Popen(
             ["/usr/bin/log", "stream", "--style", "compact", "--predicate", WATCH_LOG_PREDICATE],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
         )
     except OSError:
         return None
 
 
-def burst_mentions_provider(stdout, first_line, debounce):
-    """Drain lines arriving within ``debounce`` so one burst causes one check."""
-    matched = parse_connected_provider(first_line) is not None
-    deadline = time.monotonic() + debounce
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        ready, _, _ = select.select([stdout], [], [], remaining)
+class EventReader:
+    """Use one buffering layer for both readiness and reads, including split lines."""
+
+    def __init__(self, stdout):
+        self.fd = stdout.fileno()
+        self.partial = b""
+        self.eof = False
+
+    def read(self, timeout):
+        ready, _, _ = select.select([self.fd], [], [], max(0, timeout))
         if not ready:
-            break
-        line = stdout.readline()
-        if not line:
-            break
-        if parse_connected_provider(line) is not None:
-            matched = True
-    return matched
+            return None
+        data = os.read(self.fd, 65536)
+        lines = (self.partial + data).split(b"\n")
+        self.eof = not data
+        if not self.eof:
+            self.partial = lines.pop()[-65536:]
+        return any(parse_connected_provider(line.decode("utf-8", errors="replace")) for line in lines)
 
 
-def watch(*, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE, max_cycles=None):
+def close_stream(stream):
+    if stream is None:
+        return
+    try:
+        stream.terminate()
+        stream.wait(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            stream.kill()
+            stream.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    finally:
+        if stream.stdout:
+            stream.stdout.close()
+
+
+def watch(ensure, *, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE, max_cycles=None):
     stop_requested = False
     previous_handlers = {}
 
@@ -1486,55 +775,55 @@ def watch(*, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_DEBOUNCE,
         except ValueError:
             pass
 
-    stream = None
+    stream = reader = None
     try:
         ensure(wait=True)
-        stream = open_provider_log_stream()
+        next_check = time.monotonic() + fallback_interval
         cycles = 0
         while not stop_requested and (max_cycles is None or cycles < max_cycles):
             cycles += 1
-            if stream is None or stream.stdout is None:
-                time.sleep(fallback_interval)
+            if stream is None:
+                stream = open_provider_log_stream()
+                reader = EventReader(stream.stdout) if stream and stream.stdout else None
+            remaining = max(0, next_check - time.monotonic())
+            matched = False
+            if reader:
+                matched = reader.read(remaining)
+                if matched and not reader.eof:
+                    deadline = min(next_check, time.monotonic() + debounce)
+                    while not stop_requested and not reader.eof and time.monotonic() < deadline:
+                        if reader.read(deadline - time.monotonic()) is None:
+                            break
+                if reader.eof:
+                    close_stream(stream)
+                    stream = reader = None
+                    if not matched:
+                        time.sleep(min(1.0, remaining))
+            else:
+                time.sleep(remaining)
+            if not stop_requested and (matched or time.monotonic() >= next_check):
                 ensure()
-                if not stop_requested:
-                    stream = open_provider_log_stream()
-                continue
-            ready, _, _ = select.select([stream.stdout], [], [], fallback_interval)
-            if stop_requested:
-                break
-            if not ready:
-                ensure()
-                continue
-            line = stream.stdout.readline()
-            if not line:
-                try:
-                    stream.terminate()
-                    stream.wait(timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    pass
-                stream = None
-                time.sleep(min(1.0, fallback_interval))
-                ensure()
-                if not stop_requested:
-                    stream = open_provider_log_stream()
-                continue
-            if burst_mentions_provider(stream.stdout, line, debounce):
-                ensure()
+                next_check = time.monotonic() + fallback_interval
     finally:
-        if stream is not None:
-            try:
-                stream.terminate()
-                stream.wait(timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                try:
-                    stream.kill()
-                except OSError:
-                    pass
+        close_stream(stream)
         for sig, handler in previous_handlers.items():
-            try:
-                signal.signal(sig, handler)
-            except ValueError:
-                pass
+            signal.signal(sig, handler)
+MACISLAND_MI_WATCH_PY
+
+cat > "$SCRATCH/mi_diagnostics.py" <<'MACISLAND_MI_DIAGNOSTICS_PY'
+"""Scene diagnostics shared by the loader, reports and the build validator."""
+
+import json
+import os
+from pathlib import Path
+
+AUDIT_FLAG_NAME = "scene-audit.enabled"
+AUDIT_LOG_NAME = "scene-audit.jsonl"
+DEFAULT_NOTCH_CLEARANCE = 12.0
+TARGET_EXPANDED_WING_CONTENT = 52.0
+AIRDROP_CARD_WIDTH = 274.0
+AIRDROP_SHOULDER_SPAN = 54.0
+AIRDROP_OBSTRUCTION_CLEARANCE = 16.0
 
 
 def scene_audit_dir():
@@ -1698,72 +987,930 @@ def _analyze_audit_record(record):
     }
 
 
-def summarize_scene_audit(audit_dir=None):
-    # type: (Optional[Path]) -> Dict[str, Any]
-    target_dir = scene_audit_dir() if audit_dir is None else Path(audit_dir)
-    flag_path = target_dir / AUDIT_FLAG_NAME
-    log_path = target_dir / AUDIT_LOG_NAME
-    enabled = flag_path.is_file()
-    log_exists = log_path.is_file()
-    if not log_exists:
-        return {
-            "enabled": enabled,
-            "log_exists": False,
-            "log_path": str(log_path),
-            "total_records": 0,
-            "scene_group_count": 0,
-            "clients_seen": [],
-            "flagged_scenes": [],
-            "short_host_events": 0,
-        }
-    grouped = {}
-    jitter_roles = set()
-    clients = set()
-    short_events = 0
+def summarize_audit_log(log_path, analyze=_analyze_audit_record, *, start_offset=0):
+    """Keep a representative bad frame and every failure observed per scene."""
+    groups = {}
+    events = []
     total = 0
     try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        stream = Path(log_path).open("rb")
+    except FileNotFoundError:
+        return {"total_records": 0, "scene_groups": [], "short_host_events": []}
+    with stream:
+        stream.seek(start_offset)
+        for line in stream:
+            try:
+                rec = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            total += 1
+            if rec.get("event") == "short_host":
+                events.append(rec)
+            if rec.get("event") != "scene_settings":
+                continue
+            item = analyze(rec)
+            key = json.dumps([item[k] for k in ("client", "elementKind", "role", "layoutMode", "family")],
+                             sort_keys=True)
+            prior = groups.get(key)
+            if prior and prior["flags"] != ["OK"]:
+                if item["flags"] == ["OK"]:
+                    continue
+                item["flags"] = list(dict.fromkeys(prior["flags"] + item["flags"]))
+            groups[key] = item
+    return {"total_records": total, "scene_groups": list(groups.values()), "short_host_events": events}
+
+
+def summarize_scene_audit(audit_dir=None, *, start_offset=0):
+    target_dir = scene_audit_dir() if audit_dir is None else Path(audit_dir)
+    path = target_dir / AUDIT_LOG_NAME
+    try:
+        summary = summarize_audit_log(path, start_offset=start_offset)
+    except OSError as exc:
+        return {"enabled": (target_dir / AUDIT_FLAG_NAME).is_file(), "log_exists": path.is_file(),
+                "log_path": str(path), "total_records": 0, "scene_group_count": 0,
+                "clients_seen": [], "flagged_scenes": [], "short_host_events": 0, "error": str(exc)}
+    groups = summary["scene_groups"]
+    clients = {s["client"] for s in groups if isinstance(s["client"], str) and s["client"]}
+    return {
+        "enabled": (target_dir / AUDIT_FLAG_NAME).is_file(),
+        "log_exists": path.is_file(),
+        "log_path": str(path),
+        "total_records": summary["total_records"],
+        "scene_group_count": len(groups),
+        "clients_seen": sorted(clients),
+        "flagged_scenes": [s for s in groups if s["flags"] != ["OK"]],
+        "short_host_events": len(summary["short_host_events"]),
+    }
+MACISLAND_MI_DIAGNOSTICS_PY
+
+cat > "$SCRATCH/loader.py" <<'MACISLAND_LOADER_PY'
+"""Inject the Dynamic Island interposer into MenuBarAgent and keep it applied."""
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+
+if __name__ == "__main__":
+    sys.dont_write_bytecode = True
+
+import mi_diagnostics
+import mi_state
+import mi_watch
+from mi_diagnostics import (
+    AUDIT_FLAG_NAME, AUDIT_LOG_NAME, clear_scene_audit, scene_audit_dir, set_scene_audit_enabled,
+)
+from mi_processes import (
+    AIRDROP_EXE, CLOCK_EXE, CONTROLCENTER_EXE, CPU_TYPE_ARM64, FACETIME_EXE,
+    HIGH_LOAD_PER_CPU, LAUNCHCTL, MENUBAR_EXE, MUSIC_EXE, SERVICE, SPOTLIGHT_EXE,
+    check_debug_access, current_build, detect_displays, detect_executable_arch, find_lldb,
+    has_library_mapping, is_library_mapped, is_traced, macho_slices, menu_bar_agent_pid,
+    parse_sip_status, probe_lldb_attach, process_age, process_identity, provider_pid, system_overloaded,
+)
+from mi_state import REAPPLY_WINDOW, log, prune_expired_attempts, take_attempt
+from mi_watch import parse_connected_provider
+
+ENVIRONMENT_KEY = "DYLD_INSERT_LIBRARIES"
+LIBRARY = str(Path.home() / "Library/MacIsland/island.dylib")
+ALLOW_UNVERIFIED_ENV = "MACISLAND_ALLOW_UNVERIFIED_BUILD"
+ALLOW_UNVERIFIED_FILE_NAME = "allow-unverified"
+# Single source of truth for verified OS builds. Every native hook resolves
+# symbols and verifies layouts at runtime; this list gates checked builds.
+SUPPORTED_BUILDS = ("26C5035r", "26C5047e", "26C5056a", "26C60", "26D5036g", "26D5036l")
+# Readiness is read through a fresh debugger attachment. Wait progressively,
+# rather than attaching repeatedly while the provider's main queue is busy.
+PROVIDER_READY_DELAYS = (0.15, 0.35, 0.75, 1.5, 2.5)
+# LLDB bounds each injected call itself (-t, microseconds) and then restores the
+# thread. The outer limit only catches an LLDB that hangs; it must stay far
+# above attach time on a loaded system, because killing LLDB while a call is in
+# flight leaves the hijacked thread returning into the executable's entry
+# point (LLDB's call return address), which re-runs main() inside the provider.
+PROVIDER_EXPR_TIMEOUT_US = 10_000_000
+PROVIDER_LLDB_TIMEOUT = 180
+# Results of an injected call that never reached the provider library's function.
+CALL_NO_SYMBOL = -100
+CALL_NOT_LOADED = -101
+# AirDropUI and MacInCallService start only when someone AirDrops to this Mac
+# or calls it, and the prompt they show is what the user is about to click.
+# Each provider attach stops the process for seconds (two attaches per patch),
+# so a fresh on-demand provider is left alone until it has run this long.
+ON_DEMAND_SETTLE_SECONDS = 120
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    name: str
+    executable: str
+    bundle: str
+    pid_getter_name: str
+    launch_on_install: bool = False
+    restart_on_stop: bool = False
+    stop_notice: Optional[str] = None
+    library_name: str = "notch-music.dylib"
+    container_bundle: Optional[str] = None
+    on_demand: bool = False
+
+
+PROVIDERS = (
+    ProviderSpec(
+        "music", MUSIC_EXE, "com.apple.MediaRemoteUIService", "music_pid",
+        launch_on_install=True,
+    ),
+    ProviderSpec(
+        "clock", CLOCK_EXE, "com.apple.ClockAngel", "clock_pid",
+        launch_on_install=True,
+        restart_on_stop=True,
+    ),
+    ProviderSpec(
+        "spotlight", SPOTLIGHT_EXE, "com.apple.campo", "spotlight_pid",
+        stop_notice="Stopped patched Spotlight",
+    ),
+    ProviderSpec(
+        "banner", CONTROLCENTER_EXE, "com.apple.controlcenter", "banner_pid",
+    ),
+    ProviderSpec(
+        "airdrop", AIRDROP_EXE, "com.apple.Sharing.AirDropUI", "airdrop_pid",
+        on_demand=True,
+    ),
+    ProviderSpec(
+        "facetime", FACETIME_EXE, "com.apple.InCallService", "facetime_pid",
+        library_name="notch-call.dylib",
+        container_bundle="com.apple.InCallService",
+        on_demand=True,
+    ),
+)
+MANAGED_COMPONENTS = ("menubar", *(spec.name for spec in PROVIDERS))
+
+
+class TaintedProviderError(RuntimeError):
+    """A timed-out operation may only be recovered on its original instance."""
+
+    def __init__(self, message, pid, identity):
+        super().__init__(message)
+        self.pid = pid
+        self.identity = identity
+
+
+def state_path():
+    return Path(LIBRARY).with_name("loader-state.json")
+
+
+def load_state():
+    return mi_state.read_state(state_path())
+
+
+def save_state(state):
+    mi_state.write_state(state_path(), state)
+
+
+def paused_components(state, now):
+    return mi_state.paused_components(state, now, MANAGED_COMPONENTS)
+
+
+def allow_unverified_path():
+    return Path(LIBRARY).with_name(ALLOW_UNVERIFIED_FILE_NAME)
+
+
+def is_private_to_user(info, is_expected_type):
+    """Whether an lstat result is ours, of the expected type, and not shared-writable."""
+    return is_expected_type(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def has_persisted_allow_unverified():
+    try:
+        info = allow_unverified_path().lstat()
     except OSError:
-        lines = []
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line:
+        return False
+    return is_private_to_user(info, stat.S_ISREG)
+
+
+def unverified_build_source(env=None):
+    source = os.environ if env is None else env
+    if ALLOW_UNVERIFIED_ENV in source:
+        value = source.get(ALLOW_UNVERIFIED_ENV, "").strip().lower()
+        return "env" if value in ("1", "true", "yes") else None
+    return "persisted" if has_persisted_allow_unverified() else None
+
+
+def allow_unverified_build(env=None):
+    return unverified_build_source(env=env) is not None
+
+
+def unverified_build_reason():
+    source = unverified_build_source()
+    if source == "env":
+        return f"{ALLOW_UNVERIFIED_ENV} is enabled"
+    if source == "persisted":
+        return "persisted unverified-build setting is enabled"
+    return None
+
+
+def format_unverified_status(source=None):
+    active = unverified_build_source() if source is None else source
+    if active == "env":
+        return f"unverified; allowed by {ALLOW_UNVERIFIED_ENV}"
+    if active == "persisted":
+        return "unverified; allowed by persisted install setting"
+    return "unsupported"
+
+
+def is_supported_build(build=None):
+    return (current_build() if build is None else build) in SUPPORTED_BUILDS
+
+
+def format_supported_builds_header():
+    builds = ", ".join(json.dumps(build) for build in SUPPORTED_BUILDS)
+    return f"#pragma once\n#define MACISLAND_SUPPORTED_BUILDS_LIST {builds}\n"
+
+
+def installed_library_arches(target_arch=None):
+    # type: (Optional[str]) -> Dict[str, Any]
+    slices = {}
+    for key, name in (("island", None), ("provider", "notch-music.dylib"), ("call", "notch-call.dylib")):
+        path = Path(LIBRARY).with_name(name) if name else Path(LIBRARY)
+        slices[key] = macho_slices(path) if path.is_file() else []
+    mismatch = bool(target_arch) and any(found and target_arch not in found for found in slices.values())
+    return {**slices, "mismatch": mismatch}
+
+
+def require_supported_build():
+    build = current_build()
+    if is_supported_build(build):
+        return build
+    reason = unverified_build_reason()
+    if reason:
+        log(f"OS build {build} is unverified; continuing because {reason}", error=True)
+        return build
+    raise RuntimeError(
+        f"Unsupported OS build {build} (supported: {', '.join(SUPPORTED_BUILDS)}); "
+        f"services left unchanged (set {ALLOW_UNVERIFIED_ENV}=1 or install with --allow-unverified)")
+
+
+def require_trusted_library(library):
+    """Refuse to inject code from a shared-writable or redirected install path."""
+    for path, expected in ((library.parent, stat.S_ISDIR), (library, stat.S_ISREG)):
+        if not is_private_to_user(path.lstat(), expected):
+            raise RuntimeError(
+                f"{path} must be owned by the current user, not be a symbolic link, "
+                "and not be group- or world-writable")
+
+
+def sip_allows_debugging(raw_output=None):
+    # type: (Optional[str]) -> bool
+    return bool(parse_sip_status(raw_output)["allows_debugging"])
+
+
+def provider_settling(spec, pid):
+    """True while an on-demand provider may still be showing its first prompt."""
+    if not spec.on_demand or not pid:
+        return False
+    age = process_age(pid)
+    # An unreadable age usually means the provider just exited; never attach blind.
+    return age is None or age < ON_DEMAND_SETTLE_SECONDS
+
+
+@contextmanager
+def temporary_launch_environment(library_path):
+    domain = subprocess.check_output(
+        [LAUNCHCTL, "print", f"gui/{os.getuid()}"], text=True
+    )
+    environment = re.search(
+        r"^\tenvironment = \{\n(.*?)^\t\}", domain, re.MULTILINE | re.DOTALL
+    )
+    if environment is None:
+        raise RuntimeError("Cannot establish prior launch environment")
+    prior = re.search(
+        rf"^\t\t{re.escape(ENVIRONMENT_KEY)} => (.*)$",
+        environment.group(1), re.MULTILINE,
+    )
+    old_value = prior.group(1) if prior else None
+    library_str = str(library_path)
+    if old_value:
+        entries = old_value.split(":")
+        value = old_value if library_str in entries else f"{old_value}:{library_str}"
+    else:
+        value = library_str
+    try:
+        subprocess.run([LAUNCHCTL, "setenv", ENVIRONMENT_KEY, value], check=True)
+        yield
+    finally:
+        restore = (["unsetenv", ENVIRONMENT_KEY] if old_value is None else
+                   ["setenv", ENVIRONMENT_KEY, old_value])
+        subprocess.run([LAUNCHCTL, *restore], check=True)
+        print("Prior launch environment restored", flush=True)
+
+
+def legacy_main(library_path):
+    """Restart through the launch environment. The caller holds loader.lock."""
+    previous_pid = menu_bar_agent_pid()
+    with temporary_launch_environment(library_path.as_posix()):
+        subprocess.run([LAUNCHCTL, "kickstart", "-k", SERVICE], check=True)
+    for _ in range(100):
+        current_pid = menu_bar_agent_pid()
+        if (current_pid and current_pid != previous_pid
+                and is_library_mapped(current_pid, library_path, timeout=20)):
+            print(f"MenuBarAgent started: {current_pid}", flush=True)
+            return current_pid
+        time.sleep(0.1)
+    raise RuntimeError("MenuBarAgent did not report a verified patched PID")
+
+
+def current_boot_arguments():
+    # NVRAM describes the next boot; kern.bootargs describes this process's OS.
+    return subprocess.check_output(
+        ["/usr/sbin/sysctl", "-n", "kern.bootargs"], text=True
+    ).strip()
+
+
+def amfi_globally_disabled():
+    return any(
+        token.startswith("amfi_get_out_of_my_way=")
+        and token.split("=", 1)[1] in ("1", "0x1")
+        for token in current_boot_arguments().split()
+    )
+
+
+def debugger_load(service, library_path, lldb, *, timeout=30):
+    """Request a suspended launch, attach briefly, and verify the loaded library."""
+    if any(c in str(library_path) for c in "\n\r\0"):
+        raise ValueError("Invalid library path")
+    launched = False
+    try:
+        # Like the installed loader, stage the variable only until launchd has
+        # spawned the target. Restore it before waiting for debugger attachment.
+        # kickstart -s works as the service owner; launchctl debug needs root.
+        with temporary_launch_environment(library_path):
+            result = subprocess.run(
+                [LAUNCHCTL, "kickstart", "-k", "-p", "-s", service], check=True,
+                capture_output=True, text=True, timeout=timeout,
+            )
+            launched = True
+        pid = int(result.stdout.strip())
+        with tempfile.TemporaryDirectory(prefix="macisland-debugger-") as scratch:
+            # Attach to the requested suspended launch and detach to resume it.
+            # Startup timing can vary; verify the mapping rather than assume
+            # attachment occurred before dyld. No debugger remains running.
+            result = subprocess.run(
+                [lldb, "--no-lldbinit", "--batch", "--attach-pid", str(pid),
+                 "--one-line-before-file",
+                 f"settings set symbols.clang-modules-cache-path {scratch}/modules",
+                 "--one-line", "process detach"],
+                check=True, capture_output=True, text=True, timeout=timeout,
+            )
+            print(result.stdout, end="", flush=True)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if is_library_mapped(pid, library_path, timeout=timeout):
+                print(f"Verified injected library in PID {pid}", flush=True)
+                return pid
+            time.sleep(0.2)
+        raise RuntimeError("Process started but injected library was not verified")
+    except BaseException:
+        if launched:
+            # No persistent launch overrides exist. Restart normally if attach
+            # or loading failed, rather than leave a suspended system service.
+            subprocess.run(
+                [LAUNCHCTL, "kill", "SIGKILL", service],
+                capture_output=True, timeout=timeout,
+            )
+            subprocess.run(
+                [LAUNCHCTL, "kickstart", service],
+                capture_output=True, timeout=timeout,
+            )
+        raise
+
+
+def music_pid():
+    return provider_pid(MUSIC_EXE)
+
+
+def clock_pid():
+    return provider_pid(CLOCK_EXE)
+
+
+def spotlight_pid():
+    return provider_pid(SPOTLIGHT_EXE)
+
+
+def banner_pid():
+    return provider_pid(CONTROLCENTER_EXE)
+
+
+def airdrop_pid():
+    return provider_pid(AIRDROP_EXE)
+
+
+def facetime_pid():
+    return provider_pid(FACETIME_EXE)
+
+
+def provider_pid_getter(spec):
+    return globals()[spec.pid_getter_name]
+
+
+def open_provider(spec, *, check):
+    subprocess.run(["/usr/bin/open", "-gj", "-b", spec.bundle], check=check, timeout=15)
+
+
+def wait_for_provider_exit(pid, get_pid):
+    """Wait up to five seconds for ``pid`` to stop being the active provider."""
+    for _ in range(50):
+        if get_pid() != pid:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def provider_library(base_library, spec):
+    return Path(base_library).with_name(spec.library_name)
+
+
+def provider_container_library(spec):
+    if not spec.container_bundle:
+        return None
+    return (
+        Path.home()
+        / "Library/Containers"
+        / spec.container_bundle
+        / "Data/Library/MacIsland"
+        / spec.library_name
+    )
+
+
+def stage_provider_library(spec, library):
+    """Mirror a trusted provider dylib into a sandboxed app's container if needed."""
+    target = provider_container_library(spec)
+    if target is None:
+        return library
+    container_lib_dir = target.parent.parent
+    info = container_lib_dir.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise RuntimeError(f"Unexpected sandbox container directory: {container_lib_dir}")
+    target_dir = target.parent
+    if target_dir.exists() or target_dir.is_symlink():
+        if not is_private_to_user(target_dir.lstat(), stat.S_ISDIR):
+            raise RuntimeError(f"Untrusted container library directory: {target_dir}")
+    else:
+        target_dir.mkdir(mode=0o700)
+        target_dir.chmod(0o700)
+    mi_state.check_call_destination(target, library)
+    source_bytes = library.read_bytes()
+    needs_write = True
+    if target.exists() and not target.is_symlink():
+        t_info = target.lstat()
+        if (
+            is_private_to_user(t_info, stat.S_ISREG)
+            and t_info.st_size == len(source_bytes)
+            and target.read_bytes() == source_bytes
+        ):
+            needs_write = False
+    if needs_write:
+        mi_state.write_entry(target, source_bytes, 0o755)
+    require_trusted_library(target)
+    return target
+
+
+def available_provider_pid(pid, get_pid):
+    if get_pid() != pid:
+        raise RuntimeError("The UI provider restarted")
+    if is_traced(pid):
+        raise RuntimeError("The UI provider is already being debugged")
+
+
+def stop_managed_provider(library, get_pid, extra_libraries=()):
+    """Release the current provider library before replacement or removal."""
+    pid = get_pid()
+    if pid is None:
+        return False
+    try:
+        mapped = subprocess.check_output(["/usr/bin/vmmap", "-w", pid], text=True, timeout=20)
+    except subprocess.CalledProcessError:
+        if get_pid() != pid:
+            return False
+        raise
+    candidates = [library, *(lib for lib in extra_libraries if lib is not None)]
+    if not any(has_library_mapping(mapped, candidate) for candidate in candidates):
+        return False
+    available_provider_pid(pid, get_pid)
+    try:
+        os.kill(int(pid), 15)
+    except ProcessLookupError:
+        return True
+    if not wait_for_provider_exit(pid, get_pid):
+        raise RuntimeError("The old UI provider is still running")
+    return True
+
+
+def stop_all_providers(library):
+    stopped = []
+    for spec in PROVIDERS:
+        container_lib = provider_container_library(spec)
+        extras = (container_lib,) if container_lib is not None else ()
+        if stop_managed_provider(provider_library(library, spec), provider_pid_getter(spec), extra_libraries=extras):
+            stopped.append(spec.name)
+            if spec.restart_on_stop:
+                open_provider(spec, check=False)
+    return stopped
+
+
+def launch_provider(spec):
+    """Start an on-demand provider and return its PID."""
+    get_pid = provider_pid_getter(spec)
+    open_provider(spec, check=True)
+    for _ in range(50):
+        pid = get_pid()
+        if pid:
+            return pid
+        time.sleep(0.1)
+    raise RuntimeError(f"The native {spec.name} UI provider did not start")
+
+
+def provider_call_expression(library, symbol, *, load, allow_unverified):
+    """Build the LLDB expression that calls ``symbol`` from ``library`` in a provider.
+
+    It evaluates to the symbol's return code, CALL_NOT_LOADED or CALL_NO_SYMBOL.
+    """
+    # Encode the filesystem bytes, including spaces and quotes, as a C literal.
+    path = '"' + ''.join(f'\\x{byte:02x}' for byte in os.fsencode(library)) + '"'
+    # Numeric Darwin dlopen flags (RTLD_NOW=0x2, RTLD_LOCAL=0x4, RTLD_NOLOAD=0x10)
+    # with explicit LLDB call-result casts avoid compiling @import Darwin against
+    # a cold Clang module cache and stay valid inside LLDB's wrapper function body.
+    expr = f'void *h = (void *)dlopen({path}, 0x12); bool resident = h != 0; '
+    if load:
+        expr += f'if (!h) h = (void *)dlopen({path}, 0x6); '
+        if allow_unverified:
+            expr += (
+                'void (*allow_fn)(int) = h ? (void(*)(int))(void *)dlsym(h, "mi_set_allow_unverified_build") : 0; '
+                'if (allow_fn) allow_fn(1); '
+            )
+    return expr + (
+        f'int (*fn)(void) = h ? (int(*)(void))(void *)dlsym(h, "{symbol}") : 0; '
+        f'int rc = !h ? {CALL_NOT_LOADED} : (fn ? fn() : {CALL_NO_SYMBOL}); '
+        'if (resident) (int)dlclose(h); (int)rc')
+
+
+def lldb_failure_detail(result):
+    """The most useful text LLDB left behind after a failed expression."""
+    detail = result.stderr.strip()
+    if detail:
+        return detail
+    errors = [line.strip() for line in result.stdout.splitlines() if "error:" in line]
+    if errors:
+        return "; ".join(errors)
+    output = result.stdout.strip()
+    return output.splitlines()[-1] if output else ""
+
+
+def call_in_provider(spec, pid, lldb, symbol, expression, *, identity, module_cache):
+    """Attach to the provider, evaluate ``expression`` and return its integer result."""
+    available_provider_pid(pid, provider_pid_getter(spec))
+    if not identity or process_identity(pid) != identity:
+        raise RuntimeError("Provider instance changed before verification")
+    try:
+        result = subprocess.run(
+            [lldb, "--no-lldbinit", "--batch", "--attach-pid", pid,
+             "-O", f"settings set symbols.clang-modules-cache-path {module_cache}",
+             "-o", f"expr -a true -t {PROVIDER_EXPR_TIMEOUT_US} -l objc++ -- " + expression,
+             "-o", "process detach"], capture_output=True, text=True,
+            timeout=PROVIDER_LLDB_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise TaintedProviderError(
+            f"LLDB did not finish {symbol} in the {spec.name} UI provider within "
+            f"{PROVIDER_LLDB_TIMEOUT} s", pid, identity) from error
+    match = re.search(r"^\(int\) \$\d+ = (-?\d+)$", result.stdout, re.MULTILINE)
+    if result.returncode or not match:
+        raise RuntimeError(
+            f"Could not verify {symbol} in the {spec.name} UI provider: {lldb_failure_detail(result)}")
+    return int(match.group(1))
+
+
+def prepare_provider(spec, library, lldb, *, launch, expected_identity=None):
+    """Install an optional native layout and verify its witness hook."""
+    name = spec.name
+    if not library.is_file():
+        return None
+    require_supported_build()
+    require_trusted_library(library)
+    pid = provider_pid_getter(spec)()
+    if pid is None and launch:
+        pid = launch_provider(spec)
+    if pid is None:
+        return None
+    identity = process_identity(pid)
+    if not identity or (expected_identity and identity != expected_identity):
+        raise RuntimeError("Provider instance changed during setup")
+    if provider_settling(spec, pid):
+        return None
+    if not lldb:
+        raise RuntimeError(f"LLDB is required for the native {name} layout")
+
+    load_library = stage_provider_library(spec, library)
+    allow_unverified = allow_unverified_build()
+    with tempfile.TemporaryDirectory(prefix=f"macisland-{name}-") as scratch:
+        def invoke(symbol, *, load):
+            expression = provider_call_expression(
+                load_library, symbol, load=load, allow_unverified=allow_unverified)
+            return call_in_provider(spec, pid, lldb, symbol, expression, identity=identity,
+                                    module_cache=f"{scratch}/modules")
+
+        enable_symbol = f"mi_{name}_enable"
+        rc = invoke(enable_symbol, load=True)
+        if rc == CALL_NOT_LOADED:
+            raise RuntimeError(f"Could not load {library.name} into the {name} UI provider")
+        if rc == CALL_NO_SYMBOL:
+            raise RuntimeError(
+                f"Symbol {enable_symbol} is missing in the {name} UI provider "
+                "(an older library may still be mapped)")
+        if rc != 0:
+            raise RuntimeError(f"The {name} UI provider rejected the build or bundle")
+        # Installation runs on the target's main queue after LLDB detaches.
+        # At login that queue can be busy; 0 means it has not run yet.
+        state = 0
+        for delay in PROVIDER_READY_DELAYS:
+            time.sleep(delay)
+            state = invoke(f"mi_{name}_status", load=False)
+            if state == 1:
+                if process_identity(pid) != identity:
+                    raise RuntimeError("Provider exited before verification completed")
+                print(f"Verified native {name} layout in PID {pid}", flush=True)
+                return pid
+            if state < 0:
+                break
+        raise RuntimeError(f"The {name} provider did not accept its native layout (state {state})")
+
+
+def restart_tainted_provider(spec, pid, identity):
+    """Replace a provider whose thread state LLDB may have left inconsistent.
+
+    Nothing about such a process can be trusted (ControlCenter kept running
+    with a second NSApplicationMain on its main thread and dropped its hot-key
+    handlers), so it is killed outright and relaunched clean.
+    """
+    get_pid = provider_pid_getter(spec)
+    if not pid or not identity or get_pid() != pid or process_identity(pid) != identity:
+        return False
+    try:
+        os.kill(int(pid), signal.SIGKILL)
+    except ProcessLookupError:
+        return False
+    if not wait_for_provider_exit(pid, get_pid):
+        raise RuntimeError("Original provider did not exit")
+    if spec.restart_on_stop:
+        open_provider(spec, check=False)
+    return True
+
+
+def prepare_spec_safely(spec, library, lldb, *, launch, expected_identity=None):
+    """Optional provider layouts must never prevent the island from loading."""
+    try:
+        return prepare_provider(spec, library, lldb, launch=launch, expected_identity=expected_identity)
+    except TaintedProviderError as error:
+        try:
+            restarted = restart_tainted_provider(spec, error.pid, error.identity)
+        except Exception as recovery_error:
+            log(f"Native {spec.name} recovery skipped: {recovery_error}", error=True)
+            return None
+        log(f"Native {spec.name} setup aborted: {error}; "
+            + ("restarted the provider so it runs unmodified" if restarted else "original instance gone"),
+            error=True)
+        return None
+    except Exception as error:
+        log(f"Native {spec.name} setup skipped: {error}", error=True)
+        return None
+
+
+def apply_providers(library_path, state, *, automatic, lldb=None, require_music=False):
+    """One scheduling policy for startup, watcher checks and manual refresh."""
+    for spec in PROVIDERS:
+        library = provider_library(library_path, spec)
+        required = require_music and spec.name == "music"
+        if automatic and not library.is_file():
             continue
         try:
-            rec = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(rec, dict):
-            continue
-        total += 1
-        event = rec.get("event")
-        if event == "scene_settings":
-            analyzed = _analyze_audit_record(rec)
-            client = rec.get("client")
-            if isinstance(client, str) and client:
-                clients.add(client)
-            key = json.dumps(
-                [client, rec.get("elementKind"), analyzed["role"], rec.get("layoutMode"), rec.get("family")],
-                sort_keys=True,
+            identity = None
+            if automatic or spec.on_demand:
+                pid = provider_pid_getter(spec)()
+                identity = process_identity(pid)
+                marker = f"{spec.name}_settling"
+                if not identity or identity == state.get(spec.name):
+                    state.pop(marker, None)
+                    if automatic:
+                        continue
+                if provider_settling(spec, pid):
+                    if identity and state.get(marker) != identity:
+                        log(f"{spec.name}: waiting for the initial prompt to settle")
+                        state[marker] = identity
+                    state.pop(spec.name, None)
+                    continue
+                state.pop(marker, None)
+            if automatic:
+                if not take_attempt(state, spec.name):
+                    continue
+                log(f"{spec.name.capitalize()} UI provider {identity} is not patched; applying")
+                if not lldb:
+                    lldb = find_lldb(required=False)
+            prepare = prepare_provider if required else prepare_spec_safely
+            patched = prepare(spec, library, lldb, launch=spec.launch_on_install and not automatic,
+                              expected_identity=identity)
+            state[spec.name] = process_identity(patched)
+        except Exception as error:
+            if required:
+                raise
+            log(f"Native {spec.name} setup skipped: {error}", error=True)
+
+
+def inject(state, *, force_debugger=False, skip_providers=False):
+    """Apply the island (required), then the provider layouts (optional).
+
+    The caller holds loader.lock. Records what was patched in ``state``.
+    """
+    require_supported_build()
+    library_path = Path(LIBRARY)
+    if not library_path.is_file():
+        raise RuntimeError("Missing island.dylib; service unchanged")
+    require_trusted_library(library_path)
+    legacy = amfi_globally_disabled() and not force_debugger
+    lldb = find_lldb(required=not legacy)
+    if not legacy:
+        if not sip_allows_debugging():
+            raise RuntimeError(
+                "This loader requires SIP debugging disabled "
+                "(csrutil enable --without debug or csrutil disable)"
             )
-            if "COMPACT_TRANSITION_MARGIN_JITTER" in analyzed["flags"]:
-                jitter_roles.add(key)
-            if key in jitter_roles and "COMPACT_TRANSITION_MARGIN_JITTER" not in analyzed["flags"]:
-                analyzed["flags"] = [f for f in analyzed["flags"] if f != "OK"] + ["COMPACT_TRANSITION_MARGIN_JITTER"]
-            grouped[key] = analyzed
-        elif event == "short_host":
-            short_events += 1
-    flagged = [entry for entry in grouped.values() if entry["flags"] != ["OK"]]
+    pid = menu_bar_agent_pid()
+    if pid and is_traced(pid):
+        raise RuntimeError("MenuBarAgent is being debugged; leave it unchanged")
+
+    # Restore the island first. At login every provider attach competes with
+    # the rest of the session for CPU, and a slow or failing optional provider
+    # must not hold back the notch itself.
+    if legacy:
+        new_pid = legacy_main(library_path)
+    else:
+        new_pid = debugger_load(SERVICE, library_path.resolve(), lldb)
+    state["menubar"] = process_identity(new_pid)
+
+    if not skip_providers:
+        apply_providers(library_path, state, automatic=False, lldb=lldb)
+    return new_pid
+
+
+def ensure(*, wait=False):
+    """Periodic check: reapply only to service instances not yet patched."""
+    library_path = Path(LIBRARY)
+    if not library_path.is_file():
+        return
+    with (library_path.parent / "loader.lock").open("a") as lock:
+        flags = fcntl.LOCK_EX if wait else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, flags)
+        except BlockingIOError:
+            return  # An install, removal or another loader is running.
+        state = load_state()
+        before = json.dumps(state, sort_keys=True)
+        try:
+            ensure_locked(library_path, state)
+        finally:
+            if json.dumps(state, sort_keys=True) != before:
+                save_state(state)
+
+
+def automatic_patching_allowed(state):
+    """Check the OS build, logging each unsupported or unverified build only once."""
+    build = current_build()
+    if is_supported_build(build):
+        state.pop("unsupported_build", None)
+        state.pop("unverified_build", None)
+        return True
+    reason = unverified_build_reason()
+    if reason is None:
+        if state.get("unsupported_build") != build:
+            log(f"Unsupported OS build {build}; automatic patching paused", error=True)
+            state["unsupported_build"] = build
+        return False
+    state.pop("unsupported_build", None)
+    if state.get("unverified_build") != build:
+        log(f"OS build {build} is unverified; continuing because {reason}", error=True)
+        state["unverified_build"] = build
+    return True
+
+
+def ensure_locked(library_path, state):
+    if not automatic_patching_allowed(state):
+        return
+
+    now = time.time()
+    for component in MANAGED_COMPONENTS:
+        prune_expired_attempts(state, component, now=now)
+    # The island itself never waits: it is a short attach without injected
+    # code. Provider attaches run code in the target and wait for a quiet
+    # system instead of spending their attempts on timeouts.
+    overloaded = system_overloaded()
+    if overloaded:
+        if not state.get("load_deferred"):
+            log("System is under heavy load; deferring UI provider patches until it settles")
+            state["load_deferred"] = True
+    else:
+        state.pop("load_deferred", None)
+    menubar = process_identity(menu_bar_agent_pid())
+    if menubar and menubar != state.get("menubar"):
+        if not take_attempt(state, "menubar", now=now):
+            return
+        log(f"MenuBarAgent {menubar} is not patched; applying")
+        try:
+            inject(state, skip_providers=True)
+        except Exception as error:
+            log(f"MenuBarAgent patch failed: {error}", error=True)
+            return
+    if not overloaded:
+        apply_providers(library_path, state, automatic=True)
+
+
+def selected_loader(globally_disabled, force_debugger):
+    return "legacy" if globally_disabled and not force_debugger else "debugger"
+
+
+def instance_report(state, name, identity):
     return {
-        "enabled": enabled,
-        "log_exists": True,
-        "log_path": str(log_path),
-        "total_records": total,
-        "scene_group_count": len(grouped),
-        "clients_seen": sorted(clients),
-        "flagged_scenes": flagged,
-        "short_host_events": short_events,
+        "identity": identity,
+        "matches_last_recorded": bool(identity) and identity == state.get(name),
     }
+
+
+def provider_report(state, spec):
+    try:
+        pid = provider_pid_getter(spec)()
+        identity = process_identity(pid)
+        report = instance_report(state, spec.name, identity)
+        report["settling"] = False
+        if pid and not identity:
+            report["error"] = "Could not verify the process start time"
+        elif spec.on_demand and identity and not report["matches_last_recorded"]:
+            age = process_age(pid)
+            if age is None:
+                report["error"] = "Could not determine the process age"
+            else:
+                report["settling"] = age < ON_DEMAND_SETTLE_SECONDS
+        return report
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        return {**instance_report(state, spec.name, None), "settling": False, "error": str(error)}
+
+
+def print_instance(label, info):
+    if info.get("error"):
+        print(f"{label}: unavailable ({info['error']})")
+        return
+    if info.get("settling"):
+        print(f"{label}: {info['identity']}; waiting for initial prompt")
+        return
+    print(f"{label}: {info['identity'] or 'not running'}; "
+          f"matches last recorded instance: {info['matches_last_recorded']}")
+
+
+def print_paused_components(names):
+    for name in names:
+        print(f"Automatic {name} reapplication paused after repeated attempts")
+
+
+def print_status(force_debugger):
+    state = load_state()
+    now = time.time()
+    build = current_build()
+    globally_disabled = amfi_globally_disabled()
+    build_status = "supported" if is_supported_build(build) else format_unverified_status()
+    print(f"OS build: {build} ({build_status})")
+    print(f"AMFI-disable boot flag active: {globally_disabled}")
+    print(f"Selected loader: {selected_loader(globally_disabled, force_debugger)}")
+    print(f"Debugger: {find_lldb(required=False) or 'not found'}")
+    print_instance("MenuBarAgent", instance_report(state, "menubar", process_identity(menu_bar_agent_pid())))
+    for spec in PROVIDERS:
+        print_instance(f"{spec.name.capitalize()} UI provider",
+                       provider_report(state, spec))
+    print_paused_components(paused_components(state, now))
+
+
+def watch(**kwargs):
+    return mi_watch.watch(ensure, **kwargs)
+
+
+def summarize_scene_audit(audit_dir=None, *, start_offset=0):
+    return mi_diagnostics.summarize_scene_audit(
+        scene_audit_dir() if audit_dir is None else audit_dir, start_offset=start_offset)
 
 
 def doctor_report(*, force_debugger=False, probe_lldb=True):
@@ -1790,7 +1937,7 @@ def doctor_report(*, force_debugger=False, probe_lldb=True):
     displays = detect_displays()
     menubar = process_identity(menu_bar_agent_pid())
     providers = {
-        spec.name: instance_report(state, spec.name, provider_identity(spec)) for spec in PROVIDERS
+        spec.name: provider_report(state, spec) for spec in PROVIDERS
     }
     scene_audit = summarize_scene_audit()
     return {
@@ -1994,12 +2141,7 @@ def run_stop_providers(library_path, state, *, as_json):
 
 
 def run_providers_only(library_path, state):
-    lldb = find_lldb()
-    for spec in PROVIDERS:
-        # Music is the primary provider here: report its failure.
-        prepare = prepare_provider if spec.name == "music" else prepare_spec_safely
-        pid = prepare(spec, provider_library(library_path, spec), lldb, launch=spec.launch_on_install)
-        state[spec.name] = process_identity(pid)
+    apply_providers(library_path, state, automatic=False, lldb=find_lldb(), require_music=True)
 
 
 def run_full_load(state, *, force_debugger):
@@ -2094,16 +2236,19 @@ import os
 from pathlib import Path
 import plistlib
 import re
-import shutil
 import subprocess
 import sys
 import time
 
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+import mi_state
+
 MODE, SOURCE = sys.argv[1], Path(sys.argv[2])
 ROOT = Path.home() / 'Library/MacIsland'
 AGENT = Path.home() / 'Library/LaunchAgents/com.macisland.loader.plist'
-BACKUP = ROOT / 'notch-backup'
-STATE = BACKUP / 'state.plist'
+STATE = ROOT / 'installation.plist'
+LEGACY_STATE = ROOT / 'notch-backup/state.plist'
 DOMAIN = f'gui/{os.getuid()}'
 MENU_SERVICE = f'{DOMAIN}/com.apple.MenuBarAgent'
 ALLOW_UNVERIFIED_ENV = 'MACISLAND_ALLOW_UNVERIFIED_BUILD'
@@ -2124,9 +2269,11 @@ CALL_CONTAINER_COPY = (
 FILES[MUSIC.name] = MUSIC
 FILES[CALL.name] = CALL
 PROVIDER_LIBS = (MUSIC, CALL)
+LOADER_MODULES = ('mi_processes.py', 'mi_state.py', 'mi_watch.py', 'mi_diagnostics.py')
+FILES.update({name: ROOT / name for name in LOADER_MODULES})
+FILES[ALLOW_UNVERIFIED_FILE.name] = ALLOW_UNVERIFIED_FILE
 AUXILIARY = [ROOT / name for name in ('loader.lock', 'loader.log', 'loader-error.log',
-                                      'loader-state.json', 'loader-state.json.next',
-                                      ALLOW_UNVERIFIED_FILE.name)]
+                                      'loader-state.json', 'loader-state.json.next')]
 WATCHER_THROTTLE_INTERVAL = 10
 
 
@@ -2193,74 +2340,69 @@ def path_entry_exists(path):
     return path.is_symlink() or path.is_file()
 
 
-def copy_entry(source, destination):
-    destination.unlink(missing_ok=True)
-    if source.is_symlink():
-        destination.symlink_to(os.readlink(source))
-    else:
-        shutil.copy2(source, destination)
-
-
 def replace_file(source, destination, mode):
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staged = destination.with_name(destination.name + '.notch-next')
-    staged.unlink(missing_ok=True)
-    try:
-        if source.is_symlink():
-            staged.symlink_to(os.readlink(source))
-        else:
-            shutil.copyfile(source, staged)
-            staged.chmod(mode)
-        staged.replace(destination)
-    finally:
-        staged.unlink(missing_ok=True)
+    if source.is_symlink():  # Original file from a v1 uninstall.
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staged = destination.with_name(destination.name + '.notch-next')
+        staged.symlink_to(os.readlink(source))
+        try:
+            staged.replace(destination)
+        finally:
+            staged.unlink(missing_ok=True)
+    else:
+        mi_state.write_entry(destination, source.read_bytes(), mode)
 
 
-def save_original():
-    if STATE.is_file():
-        state = plistlib.loads(STATE.read_bytes())
-        changed = False
-        for extra in PROVIDER_LIBS:
-            if extra.name not in state['files']:
-                if path_entry_exists(extra):
-                    raise RuntimeError(f'Unmanaged provider library exists: {extra}')
-                state['files'][extra.name] = {'existed': False, 'mode': 0o755}
-                changed = True
-        if changed:
-            temporary = BACKUP / 'state.next'
-            temporary.write_bytes(plistlib.dumps(state))
-            temporary.chmod(0o600)
-            temporary.replace(STATE)
-        return state
-    for extra in PROVIDER_LIBS:
-        if path_entry_exists(extra):
-            raise RuntimeError(f'Unmanaged provider library exists: {extra}')
-    if BACKUP.exists():
-        raise RuntimeError(f'Incomplete backup exists: {BACKUP}; refusing to overwrite it')
-    state = {'version': 1, 'files': {}, 'preferences': [],
-             'auxiliary_existed': {p.name: p.exists() for p in AUXILIARY}}
-    # Read every setting before creating or modifying installation state.
-    for domain, key, _ in active_preferences():
-        state['preferences'].append({'domain': domain, 'key': key, **preference(domain, key)})
-    BACKUP.mkdir(parents=True, mode=0o700)
+def installation_state():
+    """v1 systems may have pre-existing user files. Never discard those on migration."""
+    for path in (STATE, LEGACY_STATE):
+        if path.is_symlink():
+            raise RuntimeError(f'Unexpected installation symlink: {path}')
+        if path.is_file():
+            state = plistlib.loads(path.read_bytes())
+            if state.get('version') not in (1, 2) or not set(state['files']).issubset(FILES):
+                raise RuntimeError(f'Unrecognized installation metadata: {path}')
+            return state
+    return None
+
+
+def installation_receipt(previous, preferences):
+    managed = set(previous['files']) if previous else set()
+    if previous and previous['version'] == 1:
+        if any(item['existed'] for item in previous['files'].values()):
+            raise RuntimeError('A legacy installation holds original user files. Uninstall it first to restore them.')
+        if not previous['auxiliary_existed'].get(ALLOW_UNVERIFIED_FILE.name):
+            managed.add(ALLOW_UNVERIFIED_FILE.name)
+    for name, path in FILES.items():
+        if path.is_symlink() or (path.exists() and (name not in managed or not path.is_file())):
+            raise RuntimeError(f'Refusing to replace unmanaged entry: {path}')
+    original = list(previous['preferences']) if previous else []
+    saved_keys = {(v['domain'], v['key']) for v in original}
+    for domain, key, value in preferences:
+        if (domain, key) not in saved_keys:
+            original.append({'domain': domain, 'key': key, **value})
+    digests = []
+    if not path_entry_exists(CALL_CONTAINER_COPY):
+        digests.append(mi_state.file_digest(SOURCE / CALL.name))
+    elif previous and mi_state.owns_call_copy(CALL_CONTAINER_COPY, previous):
+        digests = list(dict.fromkeys((mi_state.file_digest(CALL_CONTAINER_COPY),
+                                      mi_state.file_digest(SOURCE / CALL.name))))
+    return {
+        'version': 2, 'call_copy_digests': digests,
+        'files': list(FILES),
+        'preferences': original,
+        'auxiliary_existed': (previous['auxiliary_existed'] if previous else
+                              {p.name: p.exists() for p in AUXILIARY}),
+        'container_dir_existed': (previous or {}).get('container_dir_existed', CALL_CONTAINER_COPY.parent.exists()),
+    }
+
+
+def retire_legacy_state():
+    LEGACY_STATE.unlink(missing_ok=True)
     try:
-        for name, path in FILES.items():
-            exists = path_entry_exists(path)
-            mode = 0o644 if not exists or path.is_symlink() else (path.stat().st_mode & 0o777)
-            state['files'][name] = {'existed': exists, 'mode': mode}
-            if exists:
-                copy_entry(path, BACKUP / name)
-        temporary = BACKUP / 'state.next'
-        temporary.write_bytes(plistlib.dumps(state))
-        temporary.chmod(0o600)
-        temporary.replace(STATE)
-    except BaseException:
-        # Only files created by this attempt, before any live state was changed.
-        for name in [*FILES, 'state.next', 'state.plist']:
-            (BACKUP / name).unlink(missing_ok=True)
-        BACKUP.rmdir()
-        raise
-    return state
+        LEGACY_STATE.parent.rmdir()
+    except OSError:
+        pass  # Never remove unrelated files.
 
 
 def preferred_loader_script():
@@ -2291,96 +2433,62 @@ def _stop_installed_providers(*, required=True, check_state=None):
     return b'Stopped patched Spotlight' in result.stdout.splitlines()
 
 
-def _restore_files_and_preferences(file_entries, backup_dir, preferences):
-    for name, details in file_entries.items():
-        path = FILES[name]
-        if details['existed']:
-            replace_file(backup_dir / name, path, details['mode'])
-        else:
-            path.unlink(missing_ok=True)
-    for domain, key, saved in preferences:
-        write_preference(domain, key, saved)
-
-
-def restore_original(state, stopped_spotlight=False):
-    for name, details in state['files'].items():
-        if details['existed'] and not path_entry_exists(BACKUP / name):
-            raise RuntimeError(f'Missing backup: {BACKUP / name}; restoration stopped')
-    # Stop the periodic check first, so it cannot reapply what is being removed.
+def restore_original(state):
+    legacy = state['version'] == 1
+    originals = {name: item for name, item in state['files'].items() if item['existed']} if legacy else {}
+    for name in originals:
+        if not path_entry_exists(LEGACY_STATE.parent / name):
+            raise RuntimeError(f'Missing original file: {name}')
     run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
-    stopped_spotlight = _stop_installed_providers(required=False, check_state=state) or stopped_spotlight
-    preferences = [(saved['domain'], saved['key'], saved) for saved in state['preferences']]
-    _restore_files_and_preferences(state['files'], BACKUP, preferences)
-    if state['files']['agent.plist']['existed']:
+    stopped_spotlight = _stop_installed_providers(required=False, check_state=state)
+    for saved in state['preferences']:
+        write_preference(saved['domain'], saved['key'], saved)
+    for name in state['files']:
+        if name in originals:
+            replace_file(LEGACY_STATE.parent / name, FILES[name], originals[name]['mode'])
+        else:
+            FILES[name].unlink(missing_ok=True)
+    if 'agent.plist' in originals:
         run('/bin/launchctl', 'bootstrap', DOMAIN, str(AGENT))
     else:
         run('/bin/launchctl', 'kickstart', '-k', MENU_SERVICE)
     if stopped_spotlight:
         reload_running_spotlight(stopped=True, ensure=False)
-    for name in FILES:
-        (BACKUP / name).unlink(missing_ok=True)
-    STATE.unlink()
-    BACKUP.rmdir()
     for path in AUXILIARY:
-        # States written by earlier versions do not list newer auxiliary files.
         if not state['auxiliary_existed'].get(path.name, False):
             path.unlink(missing_ok=True)
-    if CALL_CONTAINER_COPY.is_file() or CALL_CONTAINER_COPY.is_symlink():
-        CALL_CONTAINER_COPY.unlink(missing_ok=True)
-        try:
-            CALL_CONTAINER_COPY.parent.rmdir()
-        except OSError:
-            pass
-
-
-def sync_allow_unverified_file(enabled=None):
-    active = allow_unverified_build() if enabled is None else bool(enabled)
-    if active:
-        staged = ALLOW_UNVERIFIED_FILE.with_name(ALLOW_UNVERIFIED_FILE.name + '.notch-next')
-        staged.unlink(missing_ok=True)
-        try:
-            staged.write_text('1\n', encoding='utf-8')
-            staged.chmod(0o600)
-            staged.replace(ALLOW_UNVERIFIED_FILE)
-        finally:
-            staged.unlink(missing_ok=True)
-    else:
+    if legacy and not state['auxiliary_existed'].get(ALLOW_UNVERIFIED_FILE.name):
         ALLOW_UNVERIFIED_FILE.unlink(missing_ok=True)
+    if mi_state.owns_call_copy(CALL_CONTAINER_COPY, state):
+        CALL_CONTAINER_COPY.unlink()
+        if not state.get('container_dir_existed', True):
+            try:
+                CALL_CONTAINER_COPY.parent.rmdir()
+            except OSError:
+                pass
+    for name in originals:
+        (LEGACY_STATE.parent / name).unlink()
+    if legacy:
+        retire_legacy_state()
+    STATE.unlink(missing_ok=True)
 
 
-def snapshot_current():
-    """Copy the currently installed files, so a failed upgrade can return to them."""
-    folder = SOURCE / 'previous'
-    folder.mkdir()
-    snapshot = {}
-    for name, path in FILES.items():
-        exists = path_entry_exists(path)
-        mode = 0o644 if not exists or path.is_symlink() else (path.stat().st_mode & 0o777)
-        snapshot[name] = {'existed': exists, 'mode': mode}
-        if exists:
-            copy_entry(path, folder / name)
-    preferences = [
-        (domain, key, preference(domain, key)) for domain, key, _ in active_preferences()
-    ]
-    allow_unverified_existed = path_entry_exists(ALLOW_UNVERIFIED_FILE)
-    return snapshot, preferences, allow_unverified_existed
-
-
-def restore_previous(previous, stopped_spotlight=False):
-    """Return to the installation that was working before this upgrade."""
-    snapshot, preferences, allow_unverified_existed = previous
-    folder = SOURCE / 'previous'
+def rollback(entries, values, stopped_spotlight):
+    """Restore only the current transaction. File contents never go into the receipt."""
     run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
     stopped_spotlight = _stop_installed_providers(required=False) or stopped_spotlight
-    _restore_files_and_preferences(snapshot, folder, preferences)
-    sync_allow_unverified_file(allow_unverified_existed)
-    # Clear state recorded by the failed upgrade and synchronously restore the
-    # previous loader before enabling its periodic LaunchAgent.
+    for path, entry in entries.items():
+        if entry is None:
+            path.unlink(missing_ok=True)
+        else:
+            mi_state.write_entry(path, *entry)
+    for domain, key, saved in values:
+        write_preference(domain, key, saved)
     (ROOT / 'loader-state.json').unlink(missing_ok=True)
     (ROOT / 'loader-state.json.next').unlink(missing_ok=True)
-    if snapshot['island.dylib']['existed'] and snapshot['loader.py']['existed']:
+    if entries[ROOT / 'island.dylib'] and entries[ROOT / 'loader.py']:
         subprocess.run(['/usr/bin/python3', str(ROOT / 'loader.py')], check=False)
-    if snapshot['agent.plist']['existed']:
+    if entries[AGENT]:
         run('/bin/launchctl', 'bootstrap', DOMAIN, str(AGENT), required=False)
     else:
         run('/bin/launchctl', 'kickstart', '-k', MENU_SERVICE, required=False)
@@ -2429,39 +2537,47 @@ def reload_running_spotlight(*, stopped=False, ensure=True):
 
 
 def install():
-    upgrading = STATE.is_file()
-    state = save_original()
-    previous = snapshot_current() if upgrading else None
+    previous = installation_state()
+    preferences = active_preferences()
+    values = [(d, k, preference(d, k)) for d, k, _ in preferences]
+    state = installation_receipt(previous, values)
+    # Rollback lives only in process memory until the new agent starts.
+    targets = [*FILES.values(), STATE]
+    if state["call_copy_digests"]:
+        targets.append(CALL_CONTAINER_COPY)
+    entries = {path: (path.read_bytes(), path.stat().st_mode & 0o777) if path.is_file() else None
+               for path in targets}
     stopped_spotlight = False
     try:
         # Stop the previous periodic check before replacing what it loads.
         run('/bin/launchctl', 'bootout', DOMAIN, str(AGENT), required=False)
         stopped_spotlight = _stop_installed_providers(required=False, check_state=state)
         replace_file(SOURCE / 'island.dylib', ROOT / 'island.dylib', 0o755)
-        replace_file(SOURCE / 'loader.py', ROOT / 'loader.py', 0o644)
+        for name in (*LOADER_MODULES, 'loader.py'):
+            replace_file(SOURCE / name, FILES[name], 0o644)
         replace_file(SOURCE / MUSIC.name, MUSIC, 0o755)
         replace_file(SOURCE / CALL.name, CALL, 0o755)
-        sync_allow_unverified_file()
-        for domain, key, value in active_preferences():
+        if allow_unverified_build():
+            mi_state.write_entry(ALLOW_UNVERIFIED_FILE, b'1\n', 0o600)
+        else:
+            ALLOW_UNVERIFIED_FILE.unlink(missing_ok=True)
+        for domain, key, value in preferences:
             write_preference(domain, key, {'present': True, 'value': value})
+        mi_state.write_entry(STATE, plistlib.dumps(state), 0o600)
         # Apply synchronously first; the island must load. Provider layouts
         # are optional and only reported if they cannot be applied.
         subprocess.run(['/usr/bin/python3', str(ROOT / 'loader.py')], check=True)
-        (SOURCE / 'agent.plist').write_bytes(plistlib.dumps(agent_definition()))
-        replace_file(SOURCE / 'agent.plist', AGENT, 0o644)
+        mi_state.write_entry(AGENT, plistlib.dumps(agent_definition()), 0o644)
         # Its first run finds the instances just patched and leaves them alone.
         run('/bin/launchctl', 'bootstrap', DOMAIN, str(AGENT))
     except BaseException:
-        if previous is not None:
-            print('Upgrade failed; restoring the previously installed version.', file=sys.stderr)
-            restore_previous(previous, stopped_spotlight)
-        else:
-            print('Installation failed; restoring the saved pre-install state.', file=sys.stderr)
-            restore_original(state, stopped_spotlight)
+        print('Installation failed; rolling back this operation.', file=sys.stderr)
+        rollback(entries, values, stopped_spotlight)
         raise
+    if previous and previous['version'] == 1:
+        retire_legacy_state()
     reload_running_spotlight(stopped=stopped_spotlight)
     print('Installed MacIsland Notch. Login injection and automatic reapplication are enabled.')
-    print(f'Original files and preferences: {BACKUP}')
 
 
 def main():
@@ -2471,10 +2587,11 @@ def main():
     with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if MODE == '--uninstall':
-            if not STATE.is_file():
-                raise RuntimeError('No MacIsland Notch backup found; existing MacIsland files were left untouched')
-            restore_original(plistlib.loads(STATE.read_bytes()))
-            print('Removed MacIsland Notch; restored the saved pre-install files and preferences.')
+            state = installation_state()
+            if state is None:
+                raise RuntimeError('No managed MacIsland Notch installation found')
+            restore_original(state)
+            print('Removed MacIsland Notch and restored the original preferences.')
         else:
             install()
 
@@ -2502,7 +2619,7 @@ if [[ "$MODE" != --uninstall ]]; then
     /usr/bin/python3 "$SCRATCH/loader.py" --check-install-env
   fi
 
-  /usr/bin/python3 -m py_compile "$SCRATCH/loader.py" "$SCRATCH/manager.py"
+  /usr/bin/python3 -m py_compile "$SCRATCH"/mi_*.py "$SCRATCH/loader.py" "$SCRATCH/manager.py"
   /usr/bin/python3 "$SCRATCH/loader.py" --emit-builds-header > "$SCRATCH/supported-builds.h"
 
   cat > "$SCRATCH/notch-layout.h" <<'MACISLAND_NOTCH_LAYOUT_H'
@@ -2512,7 +2629,6 @@ if [[ "$MODE" != --uninstall ]]; then
 #include <stdbool.h>
 
 __attribute__((visibility("hidden"))) bool MacIslandIsMenuBarAgent(void);
-__attribute__((visibility("hidden"))) BOOL MacIslandShortHostAvailable(void);
 
 // The upper shoulder joins the bezel outside the native content area. This is
 // the nominal width used for content margins and for screens without measured
@@ -2537,10 +2653,6 @@ static inline MacIslandNotchHardwareShape MacIslandNotchShapeForPanel(size_t pix
     // 14-inch MacBook Pro, 3024 x 1964, and unmeasured notched panels.
     return (MacIslandNotchHardwareShape){9.25, 20.5};
 }
-// Room for the full-height digits drawn above the short activity's controls.
-static const CGFloat MacIslandShortContentClearance = 14;
-// Keep room for native controls even before the Clock UI provider is patched.
-static const CGFloat MacIslandShortPanelClearance = 6;
 // AirDropUI's ObstructionClearingWidthLayout sizes vertical share/failure cards to 274pt
 // (224pt content + 25pt horizontal margins), while LowersBelowObstructionLayout places
 // top icons/previews at CGRectGetMaxY(integratedObstructionRect) - 9pt (tucked for iPhone's
@@ -2591,19 +2703,6 @@ static inline CGFloat MacIslandScreenExpandedMaxWidth(NSScreen *screen) {
     NSRect cutout = NSZeroRect;
     if (!MacIslandScreenNotchCutout(screen, &cutout)) return 0;
     return MacIslandExpandedMaxWidth(cutout.size.width, MacIslandCenteredDisplayWidth(screen, cutout));
-}
-
-static inline CGFloat MacIslandShortViewportInset(CGFloat cutoutHeight) {
-    return cutoutHeight + MacIslandShortContentClearance;
-}
-
-static inline NSRect MacIslandMakeShortObstructionSentinel(CGFloat midX, CGFloat cutoutHeight) {
-    return NSMakeRect(midX - 0.5, -MacIslandShortViewportInset(cutoutHeight) - 1, 1, 1);
-}
-
-static inline BOOL MacIslandIsShortObstructionSentinel(NSRect rect, CGFloat cutoutHeight) {
-    return NSEqualSizes(rect.size, NSMakeSize(1, 1)) &&
-           fabs(NSMaxY(rect) + MacIslandShortViewportInset(cutoutHeight)) <= 0.01;
 }
 
 __attribute__((visibility("hidden"))) NSString *MacIslandAuditLogPath(void);
@@ -4528,219 +4627,6 @@ __attribute__((constructor)) static void installNotchContentInsets(void) {
 }
 MACISLAND_SAFEAREA_M
 
-  cat > "$SCRATCH/short-host.m" <<'MACISLAND_SHORT_HOST_M'
-#import <AppKit/AppKit.h>
-#import <QuartzCore/QuartzCore.h>
-#import <objc/runtime.h>
-#import <objc/message.h>
-#import "notch-layout.h"
-#include <stdlib.h>
-#include <stdatomic.h>
-#include <string.h>
-
-// The tagged FBS obstruction is already expressed in the new, below-notch
-// content viewport. Move the AppKit event owner and its presentation together.
-static char shortHostFrameKey, shortTranslationKey, shortClipKey, shortAuditKey;
-static void (*nativeHostSetFrame)(NSView *, SEL, NSRect);
-static void (*nativeHostLayout)(NSView *, SEL);
-static _Thread_local BOOL writingShortFrame;
-static atomic_bool shortHostAvailable;
-__attribute__((visibility("hidden"))) BOOL MacIslandShortHostAvailable(void) {
-    return atomic_load(&shortHostAvailable);
-}
-
-static id hostSetting(id object, NSString *name) {
-    SEL selector = NSSelectorFromString(name);
-    return [object respondsToSelector:selector] ? ((id (*)(id, SEL))objc_msgSend)(object, selector) : nil;
-}
-static BOOL matchesShortViewport(id settings, CGFloat cutoutWidth, CGFloat cutoutHeight, NSSize nativeSize) {
-    for (NSString *prefix in @[@"", @"hosted"]) {
-        NSString *rectName = prefix.length ? @"hostedIntegratedObstructionRect" : @"integratedObstructionRect";
-        NSString *sizeName = prefix.length ? @"hostedMinimumSize" : @"elementViewMinimumSize";
-        id exclusion = hostSetting(settings, rectName);
-        id minimum = hostSetting(settings, sizeName);
-        if (![exclusion isKindOfClass:NSValue.class] || strcmp([exclusion objCType], @encode(NSRect)) ||
-            ![minimum isKindOfClass:NSValue.class] || strcmp([minimum objCType], @encode(NSSize))) continue;
-        NSRect rect = [exclusion rectValue];
-        NSSize size = [minimum sizeValue];
-        CGFloat inset = MacIslandShortViewportInset(cutoutHeight);
-        if (MacIslandIsShortObstructionSentinel(rect, cutoutHeight) &&
-            fabs(size.height - nativeSize.height) <= 1 && size.height > inset &&
-            nativeSize.width >= cutoutWidth) return YES;
-    }
-    return NO;
-}
-static NSRect positionedHostFrame(NSView *host, NSRect nativeFrame) {
-    NSView *parent = host.superview;
-    NSWindow *window = host.window;
-    NSScreen *screen = window.screen;
-    NSRect cutout = NSZeroRect;
-    if (!MacIslandScreenNotchCutout(screen, &cutout) || !parent.isFlipped ||
-        fabs(window.frame.size.height - screen.frame.size.height) > 1 ||
-        fabs(nativeFrame.size.height - parent.bounds.size.height) > 1 ||
-        fabs(nativeFrame.size.width - parent.bounds.size.width) > 1) return nativeFrame;
-    CGFloat width = cutout.size.width;
-    CGFloat height = cutout.size.height;
-    if (nativeFrame.size.width <= width || nativeFrame.size.height <= height) return nativeFrame;
-    Class hostingClass = NSClassFromString(@"NSSceneHostingView");
-    for (NSView *child in host.subviews) {
-        if (![child isKindOfClass:hostingClass]) continue;
-        id settings = hostSetting(hostSetting(child, @"scene"), @"settings");
-        if (!matchesShortViewport(settings, width, height, nativeFrame.size)) continue;
-        CGFloat inset = MacIslandShortViewportInset(height);
-        nativeFrame.origin.y += inset;
-        nativeFrame.size.height -= inset;
-        break;
-    }
-    return nativeFrame;
-}
-// MenuBarCore gates updates to the backing layer, even when AppKit has moved
-// its event owner. Translate the existing remote scene by the remaining delta.
-static void allowShortHostOverdraw(CALayer *layer, NSHashTable<CALayer *> *unclipped, NSUInteger depth) {
-    if ([NSStringFromClass(layer.class) isEqualToString:@"SceneHosting._SceneLayerHost"]) {
-        if (layer.masksToBounds) {
-            [unclipped addObject:layer];
-            layer.masksToBounds = NO;
-        }
-    } else if (depth) {
-        for (CALayer *child in layer.sublayers) allowShortHostOverdraw(child, unclipped, depth - 1);
-    }
-}
-static void alignHostedPresentation(NSView *view) {
-    CALayer *layer = view.layer;
-    if (!layer || !layer.superlayer) return;
-    NSValue *nativeFrame = objc_getAssociatedObject(view, &shortHostFrameKey);
-    NSNumber *previous = objc_getAssociatedObject(layer, &shortTranslationKey);
-    NSHashTable<CALayer *> *unclipped = objc_getAssociatedObject(view, &shortClipKey);
-    if (!nativeFrame && !previous && !unclipped) return;
-    // The native baseline layout can draw the top of its digits above the
-    // remote surface. The moved short host reserves room for that overdraw.
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    if (nativeFrame) {
-        if (!unclipped) {
-            unclipped = [NSHashTable weakObjectsHashTable];
-            objc_setAssociatedObject(view, &shortClipKey, unclipped, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        allowShortHostOverdraw(layer, unclipped, 3);
-    } else {
-        for (CALayer *child in unclipped.allObjects) child.masksToBounds = YES;
-        objc_setAssociatedObject(view, &shortClipKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [CATransaction commit];
-    CATransform3D transform = layer.sublayerTransform;
-    CATransform3D prior = CATransform3DMakeTranslation(0, previous.doubleValue, 0);
-    if (!CATransform3DEqualToTransform(transform, prior)) {
-        // Another native owner replaced this transform. Leave it in control.
-        objc_setAssociatedObject(layer, &shortTranslationKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return;
-    }
-    CGFloat delta = nativeFrame ? NSMinY(view.frame) - CGRectGetMinY(layer.frame) : 0;
-    if (fabs(delta - previous.doubleValue) < 0.001) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    layer.sublayerTransform = CATransform3DMakeTranslation(0, delta, 0);
-    [CATransaction commit];
-    objc_setAssociatedObject(layer, &shortTranslationKey, delta ? @(delta) : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-static NSRect resolvedRequestedHostFrame(NSView *view, NSRect requested) {
-    NSValue *saved = objc_getAssociatedObject(view, &shortHostFrameKey);
-    if (!saved) return requested;
-    NSRect unshifted = saved.rectValue;
-    NSRect current = view.frame;
-    if (NSEqualRects(requested, current)) return unshifted;
-    // Preserve the unshifted vertical span when AppKit reads the already-moved
-    // view.frame and updates only horizontal position or width.
-    if (fabs(NSMinY(requested) - NSMinY(current)) < 0.5 &&
-        fabs(NSHeight(requested) - NSHeight(current)) < 0.5 &&
-        NSMinY(current) > NSMinY(unshifted) + 0.5) {
-        requested.origin.y = unshifted.origin.y;
-        requested.size.height = unshifted.size.height;
-    }
-    return requested;
-}
-static void emitShortHostAudit(NSString *auditPath, NSView *view, NSRect requested, NSRect positioned, BOOL adjusted) {
-    id client = NSNull.null;
-    id elementKind = NSNull.null;
-    Class hostingClass = NSClassFromString(@"NSSceneHostingView");
-    for (NSView *child in view.subviews) {
-        if (![child isKindOfClass:hostingClass]) continue;
-        id settings = hostSetting(hostSetting(child, @"scene"), @"settings");
-        if (!settings) continue;
-        client = MacIslandAuditDataValue(hostSetting(settings, @"clientIdentifier"));
-        elementKind = MacIslandAuditDataValue(hostSetting(settings, @"elementKindIdentifier"));
-        break;
-    }
-    NSDictionary *record = @{
-        @"event": @"short_host",
-        @"client": client,
-        @"elementKind": elementKind,
-        @"adjusted": @(adjusted),
-        @"requestedFrame": MacIslandAuditRectDict(requested),
-        @"positionedFrame": MacIslandAuditRectDict(positioned),
-    };
-    NSString *signature = MacIslandAuditSerialize(record);
-    NSString *previous = objc_getAssociatedObject(view, &shortAuditKey);
-    if (!signature || [previous isEqualToString:signature]) return;
-    objc_setAssociatedObject(view, &shortAuditKey, signature, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    MacIslandAuditAppendRecord(auditPath, record);
-}
-static void setHostFrame(NSView *view, SEL selector, NSRect requested) {
-    if (writingShortFrame) { nativeHostSetFrame(view, selector, requested); return; }
-    BOOL hadPriorAdjustment = objc_getAssociatedObject(view, &shortHostFrameKey) != nil;
-    requested = resolvedRequestedHostFrame(view, requested);
-    NSRect frame = positionedHostFrame(view, requested);
-    BOOL adjusted = !NSEqualRects(frame, requested);
-    objc_setAssociatedObject(view, &shortHostFrameKey, adjusted ? [NSValue valueWithRect:requested] : nil,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    writingShortFrame = YES;
-    nativeHostSetFrame(view, selector, frame);
-    writingShortFrame = NO;
-    alignHostedPresentation(view);
-    if (adjusted || hadPriorAdjustment) {
-        NSString *auditPath = MacIslandAuditLogPath();
-        if (auditPath) emitShortHostAudit(auditPath, view, requested, frame, adjusted);
-    }
-}
-static void layoutHost(NSView *view, SEL selector) {
-    if (!writingShortFrame) {
-        NSValue *saved = objc_getAssociatedObject(view, &shortHostFrameKey);
-        NSRect nativeFrame = saved ? saved.rectValue : view.frame;
-        if (!NSEqualRects(view.frame, positionedHostFrame(view, nativeFrame)))
-            setHostFrame(view, @selector(setFrame:), nativeFrame);
-    }
-    nativeHostLayout(view, selector);
-    alignHostedPresentation(view);
-}
-static void installShortHostLayout(NSUInteger attempt) {
-    Class cls = NSClassFromString(@"MenuBarCore.SceneHostDisplayItemContainerView");
-    if (!cls) {
-        int64_t delay = attempt < 100 ? 50 * NSEC_PER_MSEC : attempt < 300 ? 500 * NSEC_PER_MSEC : 5 * NSEC_PER_SEC;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delay), dispatch_get_main_queue(), ^{
-            installShortHostLayout(attempt + 1);
-        });
-        return;
-    }
-    if (![cls isSubclassOfClass:NSView.class] || nativeHostSetFrame) return;
-    Method frame = class_getInstanceMethod(cls, @selector(setFrame:));
-    Method layout = class_getInstanceMethod(cls, @selector(layout));
-    Method expectedFrame = class_getInstanceMethod(NSView.class, @selector(setFrame:));
-    Method expectedLayout = class_getInstanceMethod(NSView.class, @selector(layout));
-    if (!frame || !layout || !expectedFrame || !expectedLayout) return;
-    if (strcmp(method_getTypeEncoding(frame), method_getTypeEncoding(expectedFrame)) != 0 ||
-        strcmp(method_getTypeEncoding(layout), method_getTypeEncoding(expectedLayout)) != 0) return;
-    nativeHostSetFrame = (void *)method_getImplementation(frame);
-    nativeHostLayout = (void *)method_getImplementation(layout);
-    class_replaceMethod(cls, @selector(setFrame:), (IMP)setHostFrame, method_getTypeEncoding(frame));
-    class_replaceMethod(cls, @selector(layout), (IMP)layoutHost, method_getTypeEncoding(layout));
-    atomic_store(&shortHostAvailable, true);
-}
-__attribute__((constructor)) static void installShortHost(void) {
-    if (MacIslandIsMenuBarAgent())
-        dispatch_async(dispatch_get_main_queue(), ^{ installShortHostLayout(0); });
-}
-MACISLAND_SHORT_HOST_M
-
   cat > "$SCRATCH/mask-geometry.m" <<'MACISLAND_MASK_GEOMETRY_M'
 #import "mask-internal.h"
 #import <objc/message.h>
@@ -6448,62 +6334,57 @@ static NSDictionary<NSString *, id> *disabledLayerActions(void) {
     return actions;
 }
 
-static BOOL isSolidContourFillLayer(CALayer *layer) {
-    return [layer.name hasPrefix:@"SimpleViewDisplayItem-"] &&
-           MacIslandIsOpaqueBlack(layer.backgroundColor) &&
-           !layer.contents &&
-           !MacIslandLayerHasSublayers(layer);
-}
-
-static void walkIslandHierarchy(NSWindow *window, CALayer *container, BOOL apply) {
+static void walkIslandHierarchy(NSWindow *window, CALayer *container, NSMutableArray *next) {
     NSArray<CALayer *> *children = MacIslandCopyLayerSublayers(container);
+    if (!children.count) return;
+    BOOL clipped = container.masksToBounds &&
+        (container.cornerRadius > 0 || MacIslandModelMaskObserver(container).applied);
     for (CALayer *child in children) {
-        if ([child.name isEqualToString:MacIslandTopUnderlayName]) {
-            continue;
-        }
-        if (isSolidContourFillLayer(container)) continue;
-        MacIslandNativeMaskObserver *observer = MacIslandModelMaskObserver(container);
-        BOOL maskedByNotch = (observer != nil && observer.applied);
-        if (isHitTestOpaqueLayer(child) && container.masksToBounds &&
-            (container.cornerRadius > 0 || maskedByNotch)) {
+        if ([child.name isEqualToString:MacIslandTopUnderlayName]) continue;
+        if (clipped && isHitTestOpaqueLayer(child)) {
             CALayer *underlay = existingTopUnderlay(child);
-            if (apply) {
-                stripInvertFilterFromContainer(container);
-                if (!underlay) {
-                    underlay = [CALayer layer];
-                    underlay.name = MacIslandTopUnderlayName;
-                    underlay.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-                    underlay.frame = child.bounds;
-                    underlay.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-                    underlay.actions = disabledLayerActions();
-                    [child insertSublayer:underlay atIndex:0];
-                } else if (!CGRectEqualToRect(underlay.frame, child.bounds)) {
-                    underlay.frame = child.bounds;
-                }
-                [coveredIslands addObject:@[window, container, child]];
-            } else {
-                [underlay removeFromSuperlayer];
-                restoreInvertFilterOnContainer(container);
+            stripInvertFilterFromContainer(container);
+            if (!underlay) {
+                underlay = [CALayer layer];
+                underlay.name = MacIslandTopUnderlayName;
+                underlay.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                underlay.frame = child.bounds;
+                underlay.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+                underlay.actions = disabledLayerActions();
+                [child insertSublayer:underlay atIndex:0];
+            } else if (!CGRectEqualToRect(underlay.frame, child.bounds)) {
+                underlay.frame = child.bounds;
             }
+            [next addObject:@[window, container, child]];
         }
-        walkIslandHierarchy(window, child, apply);
+        walkIslandHierarchy(window, child, next);
     }
 }
 
 static void scanTopHitWindows(void) {
-    BOOL apply = !invertColorsEnabled();
-    NSMutableArray<NSArray *> *nextCovered = [NSMutableArray array];
-    coveredIslands = nextCovered;
-
-    NSArray<NSWindow *> *windows = topHitCandidateWindows();
-
+    NSMutableArray<NSArray *> *next = [NSMutableArray array];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (NSWindow *window in windows) {
-        if (!isIslandWindow(window)) continue;
-        CALayer *root = islandRootLayer(window);
-        if (root) walkIslandHierarchy(window, root, apply);
+    if (!invertColorsEnabled()) {
+        for (NSWindow *window in topHitCandidateWindows()) {
+            if (!isIslandWindow(window)) continue;
+            CALayer *root = islandRootLayer(window);
+            if (root) walkIslandHierarchy(window, root, next);
+        }
     }
+    // A removed window, a moved child and a container with a second hit
+    // layer each require different cleanup. Match by layer, not by index.
+    for (NSArray *old in coveredIslands) {
+        BOOL keepHit = NO, keepFilters = NO;
+        for (NSArray *entry in next) {
+            keepHit |= entry[2] == old[2];
+            keepFilters |= entry[1] == old[1];
+        }
+        if (!keepHit) [existingTopUnderlay(old[2]) removeFromSuperlayer];
+        if (!keepFilters) restoreInvertFilterOnContainer(old[1]);
+    }
+    coveredIslands = next;
+    if (redirectTargetWindow && !isIslandWindow(redirectTargetWindow)) redirectTargetWindow = nil;
     [CATransaction commit];
 }
 
@@ -6672,7 +6553,7 @@ static BOOL isTrackedMouseEvent(NSEventType type) {
 
 static void hookedSetHitTestsAsOpaque(CALayer *layer, SEL selector, BOOL value) {
     ((void (*)(id, SEL, BOOL))origSetHitTestsAsOpaque)(layer, selector, value);
-    if (value) scheduleTopHitScan();
+    scheduleTopHitScan();
 }
 
 static void hookedSetFilters(CALayer *layer, SEL selector, NSArray *filters) {
@@ -6824,11 +6705,18 @@ static void installTopHitHooks(void) {
         scanTopHitWindows();
     }];
 
+    for (NSNotificationName name in @[NSWindowDidChangeScreenNotification, NSWindowDidResizeNotification,
+                                      NSWindowWillCloseNotification, NSApplicationDidChangeScreenParametersNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *note) { scheduleTopHitScan(); }];
+    __block NSUInteger ticks = 0;
     topHitVerifyTimer = [NSTimer timerWithTimeInterval:0.5
                                                repeats:YES
                                                  block:^(__unused NSTimer *timer) {
         verifyTopRowHitShapes();
-        scanTopHitWindows();
+        // Event hooks cover ordinary changes. Keep a slower discovery pass
+        // for layers moved without any observable property change.
+        if (++ticks % 4 == 0) scheduleTopHitScan();
     }];
     topHitVerifyTimer.tolerance = 0.25;
     [NSRunLoop.mainRunLoop addTimer:topHitVerifyTimer forMode:NSRunLoopCommonModes];
@@ -6918,16 +6806,13 @@ static char bubbleScaledKey;
 static char bubbleParentKey;
 static NSString *const MacIslandBubbleAnimationKey = @"MacIslandDetachedBubble";
 
-// Parents whose children may be bubble items, compared by pointer only on the
-// hot path; a match implies the parent is alive because it still owns the child.
-enum { MacIslandBubbleParentSlots = 8 };
-static __unsafe_unretained CALayer *bubbleParents[MacIslandBubbleParentSlots];
+// The display link only reads the atomic association. Reconcile membership
+// and rollback on the main queue, without retaining windows or their layers.
+static NSHashTable<CALayer *> *bubbleParents;
+static NSHashTable<CALayer *> *scaledItems;
 
 static BOOL isTrackedParent(CALayer *parent) {
-    if (!parent) return NO;
-    for (NSUInteger i = 0; i < MacIslandBubbleParentSlots; i++)
-        if (bubbleParents[i] == parent) return YES;
-    return NO;
+    return parent && objc_getAssociatedObject(parent, &bubbleParentKey) != nil;
 }
 
 static BOOL hasMergeFilters(CALayer *layer) {
@@ -6983,11 +6868,11 @@ static CGRect nativeFrame(CALayer *layer) {
 
 static void updateBubbleItem(CALayer *layer) {
     if ([layer.name hasPrefix:@"EventRegionViewDisplayItem-"]) return;
-    BOOL scaled = objc_getAssociatedObject(layer, &bubbleScaledKey) != nil;
+    NSValue *lastWrite = objc_getAssociatedObject(layer, &bubbleScaledKey);
+    BOOL scaled = lastWrite != nil;
     CATransform3D target = CATransform3DIdentity;
     NSRect cutout;
     CALayer *scene = layer.superlayer;
-    if (hasMergeFilters(scene)) scene = scene.superlayer;
     if (sceneCutout(scene, &cutout))
         target = MacIslandDetachedBubbleTransform(nativeFrame(layer), layer.anchorPoint, cutout,
                                                   MacIslandDetachedBubbleDiameter);
@@ -6995,6 +6880,11 @@ static void updateBubbleItem(CALayer *layer) {
     if (!wantsScale && !scaled) return;
     CATransform3D current = layer.sublayerTransform;
     // Never take over a sublayerTransform MenuBarAgent set itself.
+    if (scaled && !CATransform3DEqualToTransform(current, lastWrite.CATransform3DValue)) {
+        objc_setAssociatedObject(layer, &bubbleScaledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [scaledItems removeObject:layer];
+        return;
+    }
     if (!scaled && !CATransform3DIsIdentity(current)) return;
     if (CATransform3DEqualToTransform(current, target)) {
         if (!wantsScale) objc_setAssociatedObject(layer, &bubbleScaledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -7017,7 +6907,10 @@ static void updateBubbleItem(CALayer *layer) {
         [layer removeAnimationForKey:MacIslandBubbleAnimationKey];
     }
     [CATransaction commit];
-    objc_setAssociatedObject(layer, &bubbleScaledKey, wantsScale ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (wantsScale) [scaledItems addObject:layer];
+    else [scaledItems removeObject:layer];
+    objc_setAssociatedObject(layer, &bubbleScaledKey, wantsScale ? [NSValue valueWithCATransform3D:target] : nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static void refreshChildren(CALayer *parent) {
@@ -7068,22 +6961,40 @@ static void hookedInsertAbove(CALayer *parent, SEL selector, CALayer *layer, CAL
     layerChanged(layer);
 }
 
-static void trackScene(CALayer *scene, NSScreen *screen, NSUInteger *count) {
-    if (objc_getAssociatedObject(scene, &bubbleParentKey) != screen)
-        objc_setAssociatedObject(scene, &bubbleParentKey, screen, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (*count < MacIslandBubbleParentSlots) bubbleParents[(*count)++] = scene;
-    for (CALayer *child in [scene.sublayers copy])
-        if (hasMergeFilters(child) && *count < MacIslandBubbleParentSlots) bubbleParents[(*count)++] = child;
+static void trackScene(CALayer *scene, NSScreen *screen, NSHashTable<CALayer *> *parents) {
+    [parents addObject:scene];
+    objc_setAssociatedObject(scene, &bubbleParentKey, screen, OBJC_ASSOCIATION_RETAIN);
+    for (CALayer *child in [scene.sublayers copy]) {
+        if (!hasMergeFilters(child)) continue;
+        [parents addObject:child];
+        objc_setAssociatedObject(child, &bubbleParentKey, screen, OBJC_ASSOCIATION_RETAIN);
+    }
 }
 
-static void finishTracking(NSUInteger count) {
-    for (NSUInteger i = count; i < MacIslandBubbleParentSlots; i++) bubbleParents[i] = nil;
-    for (NSUInteger i = 0; i < count; i++) refreshChildren(bubbleParents[i]);
+static void finishTracking(NSHashTable<CALayer *> *parents) {
+    if (!scaledItems) scaledItems = [NSHashTable weakObjectsHashTable];
+    for (CALayer *old in bubbleParents.allObjects) {
+        if (![parents containsObject:old])
+            objc_setAssociatedObject(old, &bubbleParentKey, nil, OBJC_ASSOCIATION_RETAIN);
+    }
+    bubbleParents = parents;
+    for (CALayer *layer in scaledItems.allObjects) {
+        if (isTrackedParent(layer.superlayer)) continue;
+        NSValue *last = objc_getAssociatedObject(layer, &bubbleScaledKey);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [layer removeAnimationForKey:MacIslandBubbleAnimationKey];
+        if (last && CATransform3DEqualToTransform(layer.sublayerTransform, last.CATransform3DValue))
+            baseSetSublayerTransform(layer, @selector(setSublayerTransform:), CATransform3DIdentity);
+        [CATransaction commit];
+        objc_setAssociatedObject(layer, &bubbleScaledKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [scaledItems removeObject:layer];
+    }
+    for (CALayer *parent in parents.allObjects) refreshChildren(parent);
 }
 
-// Rebuild the tracked parents from the island windows on the notched screens.
 static void rescanBubbleParents(void) {
-    NSUInteger count = 0;
+    NSHashTable *parents = [NSHashTable weakObjectsHashTable];
     for (NSWindow *window in NSApp.windows) {
         CALayer *scene = window.contentView.layer;
         NSScreen *screen = window.screen;
@@ -7091,9 +7002,19 @@ static void rescanBubbleParents(void) {
             [NSStringFromClass(scene.class) containsString:@"MBGated_"] &&
             fabs(window.frame.size.width - screen.frame.size.width) < 1 &&
             fabs(window.frame.size.height - screen.frame.size.height) < 1;
-        if (eligible) trackScene(scene, screen, &count);
+        if (eligible) trackScene(scene, screen, parents);
     }
-    finishTracking(count);
+    finishTracking(parents);
+}
+
+static void scheduleBubbleScan(void) {
+    static BOOL pending;
+    if (pending) return;
+    pending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        pending = NO;
+        rescanBubbleParents();
+    });
 }
 
 static void loadBaseLayerSetters(void) {
@@ -7113,9 +7034,9 @@ static BOOL replaceLayerMethod(SEL selector, IMP replacement, void **original) {
 #ifdef MACISLAND_TESTING
 void MacIslandTrackBubbleSceneForTesting(CALayer *scene, NSScreen *screen) {
     loadBaseLayerSetters();
-    NSUInteger count = 0;
-    trackScene(scene, screen, &count);
-    finishTracking(count);
+    NSHashTable *parents = [NSHashTable weakObjectsHashTable];
+    if (scene && screen) trackScene(scene, screen, parents);
+    finishTracking(parents);
 }
 #endif
 
@@ -7142,7 +7063,7 @@ static void installDetachedBubbleScale(void) {
                                           NSWindowDidChangeScreenNotification,
                                           NSApplicationDidChangeScreenParametersNotification])
             [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
-                                                        usingBlock:^(__unused NSNotification *note) { rescanBubbleParents(); }];
+                                                        usingBlock:^(__unused NSNotification *note) { scheduleBubbleScan(); }];
     });
 }
 MACISLAND_BUBBLE_M
@@ -7525,6 +7446,72 @@ func resolveDynamicPath(
 }
 MACISLAND_REFLECTION_SWIFT
 
+  cat > "$SCRATCH/notch-geometry.swift" <<'MACISLAND_NOTCH_GEOMETRY_SWIFT'
+import CoreGraphics
+
+/// Dimensions in screen points, shared by AppKit and the Catalyst provider.
+struct ScreenNotch: Equatable {
+  let width: CGFloat
+  let height: CGFloat
+  let centeredDisplayWidth: CGFloat
+
+  var size: CGSize { CGSize(width: width, height: height) }
+
+  static func geometry(frame: CGRect, left: CGRect, right: CGRect, height: CGFloat) -> Self? {
+    guard height.isFinite, height > 0, left.width > 0, right.width > 0,
+      left.maxX >= frame.minX, right.minX <= frame.maxX
+    else { return nil }
+    let width = right.minX - left.maxX
+    let mid = left.maxX + width * 0.5
+    let span = 2 * min(mid - frame.minX, frame.maxX - mid)
+    guard width.isFinite, width > 0, span.isFinite, span >= width else { return nil }
+    return Self(width: width, height: height, centeredDisplayWidth: span)
+  }
+
+  // The system publishes a slightly padded obstruction. AirDrop can also add clearance.
+  static func matches(_ size: CGSize, obstruction: CGSize, clearance: CGFloat = 0) -> Bool {
+    guard size.width > 0, size.height > 0, obstruction.width > 0, obstruction.height > 0,
+      abs(size.width - obstruction.width) <= 4
+    else { return false }
+    let delta = obstruction.height - size.height
+    return abs(delta) <= 4 || (clearance > 0 && abs(delta - clearance) <= 4)
+  }
+}
+MACISLAND_NOTCH_GEOMETRY_SWIFT
+
+  cat > "$SCRATCH/music-geometry.swift" <<'MACISLAND_MUSIC_GEOMETRY_SWIFT'
+import CoreGraphics
+
+struct MusicHeaderFrames {
+  let size: CGSize
+  let art: CGRect
+  let metadata: CGRect
+  let accessory: CGRect
+
+  init(width: CGFloat, cutout: CGSize, artwork: CGSize, textHeight: CGFloat, trailing: CGSize, gap: CGFloat) {
+    let wing = max(0, (width - cutout.width) / 2)
+    let fits = max(artwork.width, trailing.width) <= wing + 0.5
+    let stacked = !fits && artwork.width + trailing.width > width
+    let textTop = cutout.height + gap
+    let artY: CGFloat
+    if fits {
+      artY = max(cutout.height, textTop + (textHeight - artwork.height) / 2)
+    } else {
+      artY = cutout.height + (stacked ? 0 : max(0, trailing.height - artwork.height) / 2)
+    }
+    art = CGRect(origin: CGPoint(x: 0, y: artY), size: artwork)
+    let trailingY = stacked ? art.maxY : art.midY - trailing.height / 2
+    accessory = CGRect(
+      origin: CGPoint(x: max(0, width - trailing.width), y: max(fits ? 0 : cutout.height, trailingY)),
+      size: trailing)
+    // When neither wing fits, the title must clear both items, including a taller accessory.
+    let textY = fits ? max(textTop, art.midY - textHeight / 2) : max(art.maxY, accessory.maxY) + gap
+    metadata = CGRect(x: fits ? wing : 0, y: textY, width: min(width, cutout.width), height: textHeight)
+    size = CGSize(width: width, height: max(art.maxY, accessory.maxY, metadata.maxY))
+  }
+}
+MACISLAND_MUSIC_GEOMETRY_SWIFT
+
   cat > "$SCRATCH/witness.swift" <<'MACISLAND_WITNESS_SWIFT'
 import AppKit
 import Darwin
@@ -7574,34 +7561,17 @@ func stackChildren(_ value: Any) -> [Any]? {
   return fields.children.map(\.value)
 }
 
-struct ScreenNotch {
-  let width: CGFloat
-  let height: CGFloat
-  // Widest span centered on the notch that still fits on the display.
-  let centeredDisplayWidth: CGFloat
-}
-
 func screenNotch(_ screen: NSScreen) -> ScreenNotch? {
-  guard screen.safeAreaInsets.top > 0,
-    let left = screen.auxiliaryTopLeftArea,
-    let right = screen.auxiliaryTopRightArea
+  guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea
   else { return nil }
-  let width = right.minX - left.maxX
-  guard width > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return ScreenNotch(
-    width: width, height: screen.safeAreaInsets.top, centeredDisplayWidth: centeredWidth)
+  return ScreenNotch.geometry(
+    frame: screen.frame, left: left, right: right, height: screen.safeAreaInsets.top)
 }
 
 func cutoutScreen(_ size: CGSize) -> NSScreen? {
   NSScreen.screens.first { screen in
-    guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
-      screen.safeAreaInsets.top > 0
-    else { return false }
-    return abs(right.minX - left.maxX - size.width) <= 4
-      && abs(screen.safeAreaInsets.top - size.height) <= 4
+    guard let notch = screenNotch(screen) else { return false }
+    return ScreenNotch.matches(notch.size, obstruction: size)
   }
 }
 
@@ -7945,14 +7915,7 @@ struct NotchMusicHeader: Layout {
   let cutoutWidth: CGFloat
   let cutoutHeight: CGFloat
 
-  private struct Positions {
-    let size: CGSize
-    let art: CGRect
-    let metadata: CGRect
-    let accessory: CGRect
-  }
-
-  private func positions(width: CGFloat?, subviews: Subviews) -> Positions {
+  private func positions(width: CGFloat?, subviews: Subviews) -> MusicHeaderFrames {
     let art = subviews[0].sizeThatFits(.unspecified)
     let accessory = subviews[3].sizeThatFits(.unspecified)
     recordMeasuredMusicWingContent(max(art.width, accessory.width))
@@ -7961,34 +7924,10 @@ struct NotchMusicHeader: Layout {
     let width = width.flatMap { $0.isFinite ? max($0, 0) : nil } ?? idealWidth
     let textWidth = min(width, cutoutWidth)
     let text = subviews[1].sizeThatFits(ProposedViewSize(width: textWidth, height: nil))
-    let wing = max(0, (width - cutoutWidth) / 2)
     let gap = max(0, subviews[0].spacing.distance(to: subviews[1].spacing, along: .vertical))
-    // Contents with large Dynamic Type or a narrow proposal flow under the camera.
-    let fits = max(art.width, accessory.width) <= wing + 0.5
-    let top = fits ? 0 : cutoutHeight
-    let rowHeight = max(art.height, accessory.height, fits ? cutoutHeight : 0)
-    let artX: CGFloat = 0
-    let accessoryX = max(0, width - accessory.width)
-    let stacksAccessory = !fits && art.width + accessory.width > width
-    let metadataTop = cutoutHeight + gap
-    let artY =
-      fits
-      ? max(cutoutHeight, metadataTop + (text.height - art.height) / 2)
-      : top + (rowHeight - art.height) / 2
-    let artFrame = CGRect(origin: CGPoint(x: artX, y: artY), size: art)
-    let textY =
-      fits
-      ? max(metadataTop, artFrame.midY - text.height / 2)
-      : top + (stacksAccessory ? art.height + accessory.height : rowHeight) + gap
-    let accessoryY = stacksAccessory ? artFrame.maxY : artFrame.midY - accessory.height / 2
-    let accessoryFrame = CGRect(
-      origin: CGPoint(x: accessoryX, y: max(fits ? 0 : top, accessoryY)), size: accessory)
-    let titleX = fits ? wing : 0
-    return Positions(
-      size: CGSize(
-        width: width, height: max(artFrame.maxY, accessoryFrame.maxY, textY + text.height)),
-      art: artFrame, metadata: CGRect(x: titleX, y: textY, width: textWidth, height: text.height),
-      accessory: accessoryFrame)
+    return MusicHeaderFrames(
+      width: width, cutout: CGSize(width: cutoutWidth, height: cutoutHeight),
+      artwork: art, textHeight: text.height, trailing: accessory, gap: gap)
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -9225,26 +9164,13 @@ private func activeAirDropPlatterNotch() -> ScreenNotch? {
 }
 
 func matchAirDropNotch(obstructionSize: CGSize, notchSizes: [CGSize]) -> CGSize? {
-  guard obstructionSize.width > 0, obstructionSize.height > 0 else { return nil }
-  for notch in notchSizes {
-    guard notch.width > 0, notch.height > 0 else { continue }
-    guard abs(notch.width - obstructionSize.width) <= 4 else { continue }
-    // Accept both canonical obstruction height (notchHeight + 2) and AirDrop's
-    // clearance-extended published obstruction height (notchHeight + 2 + 16).
-    if abs(notch.height - obstructionSize.height) <= 4
-      || abs((notch.height + airDropObstructionClearance) - obstructionSize.height) <= 4
-    {
-      return notch
-    }
+  notchSizes.first {
+    ScreenNotch.matches($0, obstruction: obstructionSize, clearance: airDropObstructionClearance)
   }
-  return nil
 }
 
 private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
-  let notches = NSScreen.screens.compactMap { screen -> CGSize? in
-    guard let m = screenNotch(screen) else { return nil }
-    return CGSize(width: m.width, height: m.height)
-  }
+  let notches = NSScreen.screens.compactMap { screenNotch($0)?.size }
   return matchAirDropNotch(obstructionSize: obstructionSize, notchSizes: notches)
 }
 
@@ -9438,9 +9364,8 @@ private func prepareAirDropHooks<P: View, R: View>(
     let targetWidth = activeAirDropPlatterNotch().map {
       compactAirDropTargetWidth(notchWidth: $0.width, centeredDisplayWidth: $0.centeredDisplayWidth)
     }
-    if let applied = applyAirDropPlatterWidthInMemory(out, plan: plan, targetWidth: targetWidth) {
-      airDropLastPlatterWidth.withLock { $0 = applied }
-    }
+    let applied = applyAirDropPlatterWidthInMemory(out, plan: plan, targetWidth: targetWidth)
+    airDropLastPlatterWidth.withLock { $0 = applied ?? 0 }
   }
   airDropReadyHandler = { native, out in
     guard let plan = airDropReadyPlan else { return }
@@ -9670,11 +9595,7 @@ let faceTimeExpandedWingSpan: CGFloat = 216
 
 private let faceTimeReadiness = OSAllocatedUnfairLock<Int32>(initialState: 0)
 
-struct FaceTimeNotchMetrics: Equatable {
-  let width: CGFloat
-  let height: CGFloat
-  let centeredDisplayWidth: CGFloat
-}
+typealias FaceTimeNotchMetrics = ScreenNotch
 
 private struct FaceTimeExpandedPatchPlan {
   let condTagOffset: Int
@@ -9713,14 +9634,7 @@ private func screenNotchMetrics(_ screen: NSObject) -> FaceTimeNotchMetrics? {
   let left = getLeft(screen, leftSel)
   let right = getRight(screen, rightSel)
   let frame = getFrame(screen, frameSel)
-  guard left.width > 0, right.width > 0 else { return nil }
-  let notchWidth = right.minX - left.maxX
-  guard notchWidth > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - frame.minX, frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return FaceTimeNotchMetrics(
-    width: notchWidth, height: insets.top, centeredDisplayWidth: centeredWidth)
+  return ScreenNotch.geometry(frame: frame, left: left, right: right, height: insets.top)
 }
 
 private func physicalNotchScreens() -> [FaceTimeNotchMetrics] {
@@ -9752,18 +9666,7 @@ private func mainScreenNotchMetrics() -> FaceTimeNotchMetrics? {
 func matchFaceTimeNotch(
   obstructionSize: CGSize, screens: [FaceTimeNotchMetrics]
 ) -> FaceTimeNotchMetrics? {
-  guard obstructionSize.width.isFinite, obstructionSize.height.isFinite,
-    obstructionSize.width > 0, obstructionSize.height > 0
-  else { return nil }
-  for screen in screens {
-    guard screen.width > 0, screen.height > 0 else { continue }
-    if abs(screen.width - obstructionSize.width) <= 4
-      && abs(screen.height - obstructionSize.height) <= 4
-    {
-      return screen
-    }
-  }
-  return nil
+  screens.first { ScreenNotch.matches($0.size, obstruction: obstructionSize) }
 }
 
 func faceTimeTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {
@@ -10201,7 +10104,7 @@ MACISLAND_SPOTLIGHT_M
     -I"$SCRATCH" \
     -o "$SCRATCH/island.dylib" \
     "$SCRATCH/island.c" "$SCRATCH/notch.m" "$SCRATCH/scene-audit.m" \
-    "$SCRATCH/activity-metrics.m" "$SCRATCH/safearea.m" "$SCRATCH/short-host.m" \
+    "$SCRATCH/activity-metrics.m" "$SCRATCH/safearea.m" \
     "$SCRATCH/mask-geometry.m" "$SCRATCH/mask-modifiers.m" "$SCRATCH/mask.m" "$SCRATCH/top-hit.m" "$SCRATCH/bubble.m" \
     -framework AppKit -framework QuartzCore -F/System/Library/PrivateFrameworks \
     -framework CoreUtils -undefined dynamic_lookup
@@ -10215,6 +10118,7 @@ MACISLAND_SPOTLIGHT_M
     -c "$SCRATCH/provider-body.S" -o "$SCRATCH/provider-body.o"
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
+    "$SCRATCH/notch-geometry.swift" "$SCRATCH/music-geometry.swift" \
     "$SCRATCH/reflection.swift" "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
     "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
@@ -10234,7 +10138,7 @@ MACISLAND_SPOTLIGHT_M
     -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
     -module-name MacIslandCall \
     -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
-    "$SCRATCH/reflection.swift" "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    "$SCRATCH/notch-geometry.swift" "$SCRATCH/reflection.swift" "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
     -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
     -o "$SCRATCH/notch-call.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"

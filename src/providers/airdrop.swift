@@ -66,26 +66,13 @@ private func activeAirDropPlatterNotch() -> ScreenNotch? {
 }
 
 func matchAirDropNotch(obstructionSize: CGSize, notchSizes: [CGSize]) -> CGSize? {
-  guard obstructionSize.width > 0, obstructionSize.height > 0 else { return nil }
-  for notch in notchSizes {
-    guard notch.width > 0, notch.height > 0 else { continue }
-    guard abs(notch.width - obstructionSize.width) <= 4 else { continue }
-    // Accept both canonical obstruction height (notchHeight + 2) and AirDrop's
-    // clearance-extended published obstruction height (notchHeight + 2 + 16).
-    if abs(notch.height - obstructionSize.height) <= 4
-      || abs((notch.height + airDropObstructionClearance) - obstructionSize.height) <= 4
-    {
-      return notch
-    }
+  notchSizes.first {
+    ScreenNotch.matches($0, obstruction: obstructionSize, clearance: airDropObstructionClearance)
   }
-  return nil
 }
 
 private func airDropCutoutNotch(_ obstructionSize: CGSize) -> CGSize? {
-  let notches = NSScreen.screens.compactMap { screen -> CGSize? in
-    guard let m = screenNotch(screen) else { return nil }
-    return CGSize(width: m.width, height: m.height)
-  }
+  let notches = NSScreen.screens.compactMap { screenNotch($0)?.size }
   return matchAirDropNotch(obstructionSize: obstructionSize, notchSizes: notches)
 }
 
@@ -279,9 +266,8 @@ private func prepareAirDropHooks<P: View, R: View>(
     let targetWidth = activeAirDropPlatterNotch().map {
       compactAirDropTargetWidth(notchWidth: $0.width, centeredDisplayWidth: $0.centeredDisplayWidth)
     }
-    if let applied = applyAirDropPlatterWidthInMemory(out, plan: plan, targetWidth: targetWidth) {
-      airDropLastPlatterWidth.withLock { $0 = applied }
-    }
+    let applied = applyAirDropPlatterWidthInMemory(out, plan: plan, targetWidth: targetWidth)
+    airDropLastPlatterWidth.withLock { $0 = applied ?? 0 }
   }
   airDropReadyHandler = { native, out in
     guard let plan = airDropReadyPlan else { return }

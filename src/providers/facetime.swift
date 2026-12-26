@@ -36,11 +36,7 @@ let faceTimeExpandedWingSpan: CGFloat = 216
 
 private let faceTimeReadiness = OSAllocatedUnfairLock<Int32>(initialState: 0)
 
-struct FaceTimeNotchMetrics: Equatable {
-  let width: CGFloat
-  let height: CGFloat
-  let centeredDisplayWidth: CGFloat
-}
+typealias FaceTimeNotchMetrics = ScreenNotch
 
 private struct FaceTimeExpandedPatchPlan {
   let condTagOffset: Int
@@ -79,14 +75,7 @@ private func screenNotchMetrics(_ screen: NSObject) -> FaceTimeNotchMetrics? {
   let left = getLeft(screen, leftSel)
   let right = getRight(screen, rightSel)
   let frame = getFrame(screen, frameSel)
-  guard left.width > 0, right.width > 0 else { return nil }
-  let notchWidth = right.minX - left.maxX
-  guard notchWidth > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - frame.minX, frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return FaceTimeNotchMetrics(
-    width: notchWidth, height: insets.top, centeredDisplayWidth: centeredWidth)
+  return ScreenNotch.geometry(frame: frame, left: left, right: right, height: insets.top)
 }
 
 private func physicalNotchScreens() -> [FaceTimeNotchMetrics] {
@@ -118,18 +107,7 @@ private func mainScreenNotchMetrics() -> FaceTimeNotchMetrics? {
 func matchFaceTimeNotch(
   obstructionSize: CGSize, screens: [FaceTimeNotchMetrics]
 ) -> FaceTimeNotchMetrics? {
-  guard obstructionSize.width.isFinite, obstructionSize.height.isFinite,
-    obstructionSize.width > 0, obstructionSize.height > 0
-  else { return nil }
-  for screen in screens {
-    guard screen.width > 0, screen.height > 0 else { continue }
-    if abs(screen.width - obstructionSize.width) <= 4
-      && abs(screen.height - obstructionSize.height) <= 4
-    {
-      return screen
-    }
-  }
-  return nil
+  screens.first { ScreenNotch.matches($0.size, obstruction: obstructionSize) }
 }
 
 func faceTimeTargetWidth(notchWidth: CGFloat, centeredDisplayWidth: CGFloat) -> CGFloat {

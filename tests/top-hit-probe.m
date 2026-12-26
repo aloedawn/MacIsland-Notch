@@ -199,6 +199,20 @@ int main(void) {
             return 6;
         }
 
+        // Removing a candidate must restore the original layer tree even
+        // when accessibility settings have not changed.
+        MacIslandSetTopHitTestWindows(@[]);
+        MacIslandScanTopHitForTesting();
+        MacIslandTopHitStatsForTesting(&covered, &strips, &redirects, &lastPt);
+        if (covered || layerHasChildNamed(roundedHit, @"MacIslandTopHitUnderlay") ||
+            layerHasChildNamed(notchedHit, @"MacIslandTopHitUnderlay") ||
+            (invertFilter && notchedContainer.filters.count != 1)) {
+            fprintf(stderr, "untracked window retained top hit changes\n");
+            return 21;
+        }
+        MacIslandSetTopHitTestWindows(@[islandWindow]);
+        MacIslandScanTopHitForTesting();
+
         // Test Invert Colors toggle ON -> restores filters & removes underlays/strips
         MacIslandSetTopHitInvertColorsForTesting(YES);
         MacIslandTopHitStatsForTesting(&covered, &strips, &redirects, &lastPt);

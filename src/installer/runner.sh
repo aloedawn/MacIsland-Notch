@@ -38,11 +38,19 @@ trap 'exit 143' TERM
 
 # defaults(1) with an absolute plist path can address a different preferences
 # namespace from the entitled app group. Use the same explicit container as
-# MenuBarAgent for both backup and restoration, leaving Apple's other keys alone.
+# MenuBarAgent for both installation and restoration, leaving Apple's other keys alone.
 # @EMBED src/installer/preferences.js preferences.js MACISLAND_PREFERENCES_JS
 
 # Stage loader and installer scripts up front so --uninstall can cleanly detach
 # providers using the current loader even without developer tools installed.
+# @EMBED src/loader/mi_processes.py mi_processes.py MACISLAND_MI_PROCESSES_PY
+
+# @EMBED src/loader/mi_state.py mi_state.py MACISLAND_MI_STATE_PY
+
+# @EMBED src/loader/mi_watch.py mi_watch.py MACISLAND_MI_WATCH_PY
+
+# @EMBED src/loader/mi_diagnostics.py mi_diagnostics.py MACISLAND_MI_DIAGNOSTICS_PY
+
 # @EMBED src/loader/loader.py loader.py MACISLAND_LOADER_PY
 
 # @EMBED src/installer/manager.py manager.py MACISLAND_MANAGER
@@ -66,7 +74,7 @@ if [[ "$MODE" != --uninstall ]]; then
     /usr/bin/python3 "$SCRATCH/loader.py" --check-install-env
   fi
 
-  /usr/bin/python3 -m py_compile "$SCRATCH/loader.py" "$SCRATCH/manager.py"
+  /usr/bin/python3 -m py_compile "$SCRATCH"/mi_*.py "$SCRATCH/loader.py" "$SCRATCH/manager.py"
   /usr/bin/python3 "$SCRATCH/loader.py" --emit-builds-header > "$SCRATCH/supported-builds.h"
 
   # @EMBED src/island/notch-layout.h notch-layout.h MACISLAND_NOTCH_LAYOUT_H
@@ -85,8 +93,6 @@ if [[ "$MODE" != --uninstall ]]; then
 
   # @EMBED src/island/safearea.m safearea.m MACISLAND_SAFEAREA_M
 
-  # @EMBED src/island/short-host.m short-host.m MACISLAND_SHORT_HOST_M
-
   # @EMBED src/island/mask-geometry.m mask-geometry.m MACISLAND_MASK_GEOMETRY_M
 
   # @EMBED src/island/mask-modifiers.m mask-modifiers.m MACISLAND_MASK_MODIFIERS_M
@@ -104,6 +110,10 @@ if [[ "$MODE" != --uninstall ]]; then
   # @EMBED src/providers/call-body.S call-body.S MACISLAND_CALL_BODY_S
 
   # @EMBED src/providers/reflection.swift reflection.swift MACISLAND_REFLECTION_SWIFT
+
+  # @EMBED src/providers/notch-geometry.swift notch-geometry.swift MACISLAND_NOTCH_GEOMETRY_SWIFT
+
+  # @EMBED src/providers/music-geometry.swift music-geometry.swift MACISLAND_MUSIC_GEOMETRY_SWIFT
 
   # @EMBED src/providers/witness.swift witness.swift MACISLAND_WITNESS_SWIFT
 
@@ -132,7 +142,7 @@ if [[ "$MODE" != --uninstall ]]; then
     -I"$SCRATCH" \
     -o "$SCRATCH/island.dylib" \
     "$SCRATCH/island.c" "$SCRATCH/notch.m" "$SCRATCH/scene-audit.m" \
-    "$SCRATCH/activity-metrics.m" "$SCRATCH/safearea.m" "$SCRATCH/short-host.m" \
+    "$SCRATCH/activity-metrics.m" "$SCRATCH/safearea.m" \
     "$SCRATCH/mask-geometry.m" "$SCRATCH/mask-modifiers.m" "$SCRATCH/mask.m" "$SCRATCH/top-hit.m" "$SCRATCH/bubble.m" \
     -framework AppKit -framework QuartzCore -F/System/Library/PrivateFrameworks \
     -framework CoreUtils -undefined dynamic_lookup
@@ -146,6 +156,7 @@ if [[ "$MODE" != --uninstall ]]; then
     -c "$SCRATCH/provider-body.S" -o "$SCRATCH/provider-body.o"
   /usr/bin/xcrun swiftc -target "$TARGET_TRIPLE" -module-name MacIslandMusic \
     -module-cache-path "$SCRATCH/swift-modules" -O -emit-library \
+    "$SCRATCH/notch-geometry.swift" "$SCRATCH/music-geometry.swift" \
     "$SCRATCH/reflection.swift" "$SCRATCH/witness.swift" "$SCRATCH/music.swift" "$SCRATCH/music-layout.swift" \
     "$SCRATCH/clock.swift" "$SCRATCH/banner.swift" "$SCRATCH/airdrop.swift" \
     "$SCRATCH/provider-abi.o" "$SCRATCH/provider-body.o" "$SCRATCH/spotlight.o" \
@@ -165,7 +176,7 @@ if [[ "$MODE" != --uninstall ]]; then
     -Fsystem "$SDK_PATH/System/iOSSupport/System/Library/Frameworks" \
     -module-name MacIslandCall \
     -module-cache-path "$SCRATCH/swift-modules-call" -O -emit-library \
-    "$SCRATCH/reflection.swift" "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
+    "$SCRATCH/notch-geometry.swift" "$SCRATCH/reflection.swift" "$SCRATCH/facetime.swift" "$SCRATCH/provider-abi-call.o" "$SCRATCH/call-body.o" \
     -Xlinker -install_name -Xlinker @rpath/notch-call.dylib \
     -o "$SCRATCH/notch-call.dylib"
   /usr/bin/codesign -f -s - "$SCRATCH/notch-call.dylib"

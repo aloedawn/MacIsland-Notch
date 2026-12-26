@@ -61,6 +61,19 @@ class AuditIslandTests(unittest.TestCase):
         self.assertEqual(analyzed_ok["minUsableWing"], 57.0)
         self.assertEqual(analyzed_ok["flags"], ["OK"])
 
+        # The final healthy frame cannot erase an earlier regression in either report.
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / audit_island.loader.AUDIT_LOG_NAME
+            log.write_text("".join(json.dumps(row) + "\n" for row in (starved, healthy)))
+            summary = audit_island.summarize_audit_log(log)
+            self.assertIn("MIN_WING_STARVED", summary["scene_groups"][0]["flags"])
+            status = audit_island.loader.summarize_scene_audit(Path(folder))
+            self.assertIn("MIN_WING_STARVED", status["flagged_scenes"][0]["flags"])
+            recent = audit_island.loader.summarize_scene_audit(
+                Path(folder), start_offset=len(json.dumps(starved)) + 1)
+            self.assertEqual(recent["total_records"], 1)
+            self.assertFalse(recent["flagged_scenes"])
+
         # ClockAngel B안 wing width: 522pt -> (522 - 222)/2 - 12 - 12 = 126pt (>= 52pt)
         clock_b = json.loads(json.dumps(healthy))
         clock_b["viewport"]["w"] = 522.0

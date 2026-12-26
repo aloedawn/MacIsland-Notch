@@ -23,7 +23,11 @@ CANDIDATE_BUILD = os.environ.get("MACISLAND_CANDIDATE_BUILD", "").strip()
 def load_loader_module():
     module = types.ModuleType("embedded_loader")
     source = LOADER_PATH.read_text(encoding="utf-8")
-    exec(compile(source, str(LOADER_PATH), "exec"), module.__dict__)
+    sys.path.insert(0, str(LOADER_PATH.parent))
+    try:
+        exec(compile(source, str(LOADER_PATH), "exec"), module.__dict__)
+    finally:
+        sys.path.pop(0)
     if CANDIDATE_BUILD and CANDIDATE_BUILD not in module.SUPPORTED_BUILDS:
         module.SUPPORTED_BUILDS = (*module.SUPPORTED_BUILDS, CANDIDATE_BUILD)
     return module
@@ -71,11 +75,13 @@ CATALYST_TARGET = "arm64e-apple-ios27.2-macabi"
 # Keep both lists in step with the swiftc calls in src/installer/runner.sh.
 MACOS_PROVIDER_SOURCES = tuple(
     PROVIDERS / name for name in (
-        "reflection.swift", "witness.swift", "music.swift", "music-layout.swift",
+        "notch-geometry.swift", "music-geometry.swift", "reflection.swift", "witness.swift", "music.swift", "music-layout.swift",
         "clock.swift", "banner.swift", "airdrop.swift",
     )
 )
-CATALYST_PROVIDER_SOURCES = (PROVIDERS / "reflection.swift", PROVIDERS / "facetime.swift")
+CATALYST_PROVIDER_SOURCES = tuple(
+    PROVIDERS / name for name in ("notch-geometry.swift", "reflection.swift", "facetime.swift")
+)
 
 SELF_TEST_RUNNER = """#include <dlfcn.h>
 #include <stdio.h>

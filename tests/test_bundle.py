@@ -34,6 +34,14 @@ class BundleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Unembedded files under src/"):
                 builder.render_installer()
 
+    def test_duplicate_install_target_is_rejected(self):
+        builder = load_builder()
+        template = ("# @EMBED src/loader/mi_watch.py loader.py OTHER_LOADER\n"
+                    "# @EMBED src/loader/loader.py loader.py ORIGINAL_LOADER\n")
+        with patch.object(Path, "read_text", return_value=template):
+            with self.assertRaisesRegex(RuntimeError, "duplicate embedded filename: loader.py"):
+                builder.render_installer()
+
     def test_bash_syntax_is_valid(self):
         result = subprocess.run(
             ["/bin/bash", "-n", str(INSTALLER_PATH)],

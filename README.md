@@ -65,7 +65,11 @@ Run as your normal user (**without `sudo`**):
 curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/install.sh | bash
 ```
 
-The installer detects the active `arm64e` / `arm64e.x1` executable slice, builds and signs the patch locally under `~/Library/MacIsland`, backs up existing MacIsland files and the three affected preferences (falling back cleanly under partial SIP when the MenuBar app group container is protected), reloads `MenuBarAgent` (plus pre-warming and patching UI providers), and registers an event-driven `com.macisland.loader` watcher (`--watch`) to re-patch newly launched providers immediately without restarting the menu bar.
+The installer detects the active `arm64e` or `arm64e.x1` slice, builds and signs the libraries locally, then installs them under `~/Library/MacIsland`. It restarts `MenuBarAgent` and registers a per-user LaunchAgent named `com.macisland.loader`. It stops if the active slice is ambiguous or if it would overwrite unmanaged files.
+
+The watcher listens for provider connections and checks again every 30 seconds. AirDrop and FaceTime get a 120-second grace period for their initial prompts. Automatic retries are limited to three attempts per component in 15 minutes, including after a menu bar restart.
+
+The installer keeps the previous files in memory only while an upgrade is in progress. It writes an `installation.plist` receipt with file ownership information and the original values of the preferences it changes. This lets removal restore each affected preference domain, even if access to the MenuBar group changes between installs. A successful upgrade retires the legacy `notch-backup` directory when it contains only the old receipt. If it contains original user files, uninstall the old version first to restore them.
 
 To test on an unverified macOS build (relying on runtime structural checks and the loader's 3-per-15-minute reapply cap; persisted for both the LaunchAgent and manual `loader.py` runs until reinstalled without it):
 
@@ -90,7 +94,7 @@ Verify the local build without installing or changing preferences:
 curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/install.sh | bash -s -- --check
 ```
 
-Uninstall and restore original files and preferences (keeps unrelated settings intact):
+Remove managed files and restore the original preference values with this command.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/install.sh | bash -s -- --uninstall
@@ -98,13 +102,17 @@ curl -fsSL https://raw.githubusercontent.com/aloedawn/MacIsland-Notch/main/insta
 
 ## Development
 
-Sources live under `src/` (`island/`, `providers/`, `loader/`, `installer/`) and bundle into `install.sh`:
+Edit the sources under `src/` and rebuild the single-file installer before committing. The loader delegates process discovery to `mi_processes.py`, retry limits and persistence to `mi_state.py`, monitoring to `mi_watch.py`, and scene analysis to `mi_diagnostics.py`.
 
 ```bash
 python3 scripts/build_installer.py
 python3 scripts/build_installer.py --check
 python3 -m unittest discover -s tests
 ```
+
+CI checks the installer and Python tests on Linux. The macOS job runs the portable Swift layout probe and isolated preference tests. The native framework probes also run locally on supported Apple Silicon builds.
+
+`python3 scripts/validate_build.py` checks a candidate build. Adding `--live` authorizes a reinstall and interactive scene audit after the preflight and test gates. The audit reads only new records and restores the previous logging state. Applying support requires a passing report for the same build and commit.
 
 ## Credits
 

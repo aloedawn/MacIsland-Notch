@@ -11,8 +11,8 @@ Stages (each one writes into the same report; any FAIL stops the verdict at FAIL
                 (via the MACISLAND_CANDIDATE_BUILD hook in tests/helpers.py).
   3. live       opt-in (--live). Reinstalls from this checkout with --allow-unverified, then
                 checks `loader.py --doctor --json`: MenuBarAgent and every running provider
-                must be the patched instance, nothing paused.
-  4. audit      opt-in (--live). Enables + clears scene audit, walks the operator through a
+                must be patched or in its initial prompt grace period, nothing paused.
+  4. audit      opt-in (--live). Reads only new audit records, walks the operator through a
                 short scenario list, then fails on any flagged scene that the last verified
                 build did not also flag.
 
@@ -235,7 +235,17 @@ def stage_live(report: Report) -> None:
     if not doctor["menubar"]["matches_last_recorded"]:
         status = "FAIL"
         notes.append("MenuBarAgent is not the patched instance")
+    deferred = []
+    on_demand = {spec.name for spec in loader.PROVIDERS if spec.on_demand}
     for name, info in doctor["providers"].items():
+        if info.get("error"):
+            status = "FAIL"
+            notes.append(f"{name} state unavailable")
+            continue
+        if name in on_demand and info["identity"] and info.get("settling"):
+            deferred.append(name)
+            notes.append(f"{name} deferred during its initial prompt")
+            continue
         if name in REQUIRED_PROVIDERS or info["identity"]:
             if not info["matches_last_recorded"]:
                 status = "FAIL"
@@ -247,7 +257,7 @@ def stage_live(report: Report) -> None:
         status = "FAIL"
         notes.append("installed library slice mismatch")
     report.stage("live", status, {"menubar": doctor["menubar"], "providers": doctor["providers"],
-                                  "paused": doctor["paused_components"]}, notes)
+                                  "paused": doctor["paused_components"], "deferred": deferred}, notes)
 
 
 # ---------------------------------------------------------------- stage 4: scene audit
@@ -264,16 +274,27 @@ def accepted_flags(build: str | None) -> set[tuple[str, str, str]]:
 
 
 def stage_audit(report: Report, *, interactive: bool) -> None:
-    loader.set_scene_audit_enabled(True)
-    loader.clear_scene_audit()
-    for step, _client in SCENARIOS:
-        if interactive:
-            input(f"  -> {step}, then press Return ")
-        else:
-            print(f"  -> {step}", flush=True)
-    if not interactive:
-        time.sleep(60)
-    summary = loader.summarize_scene_audit()
+    target = loader.scene_audit_dir()
+    log_path = target / loader.AUDIT_LOG_NAME
+    offset = log_path.stat().st_size if log_path.is_file() else 0
+    if offset >= 8 * 1024 * 1024:
+        report.stage("audit", "FAIL", {}, ["scene audit log is full; existing records retained"])
+        return
+    already_enabled = (target / loader.AUDIT_FLAG_NAME).is_file()
+    try:
+        if not already_enabled:
+            loader.set_scene_audit_enabled(True, target)
+        for step, _client in SCENARIOS:
+            if interactive:
+                input(f"  -> {step}, then press Return ")
+            else:
+                print(f"  -> {step}", flush=True)
+        if not interactive:
+            time.sleep(60)
+        summary = loader.summarize_scene_audit(target, start_offset=offset)
+    finally:
+        if not already_enabled:
+            loader.set_scene_audit_enabled(False, target)
     base_build, _ = last_verified_fingerprint()
     known = accepted_flags(base_build)
     new_flags = [
@@ -292,7 +313,6 @@ def stage_audit(report: Report, *, interactive: bool) -> None:
     if missing:
         status = "WARN" if status == "PASS" else status
         notes.append(f"scenarios not observed: {', '.join(missing)}")
-    loader.set_scene_audit_enabled(False)
     report.stage("audit", status, {**summary, "new_flags": new_flags, "missing_clients": missing}, notes)
 
 
@@ -300,8 +320,10 @@ def stage_audit(report: Report, *, interactive: bool) -> None:
 
 def apply_support(build: str) -> None:
     report_path = VALIDATION_DIR / build / "report.json"
-    if not report_path.is_file() or json.loads(report_path.read_text())["verdict"] != "PASS":
-        raise SystemExit(f"No PASS report for {build}; run with --live first.")
+    result = json.loads(report_path.read_text()) if report_path.is_file() else {}
+    if (result.get("verdict") != "PASS" or result.get("build") != build
+            or result.get("commit") != git("rev-parse", "--short", "HEAD")):
+        raise SystemExit(f"No matching PASS report for {build} at this commit. Run with --live first.")
     if build in loader.SUPPORTED_BUILDS:
         raise SystemExit(f"{build} is already supported.")
     old = loader.SUPPORTED_BUILDS
@@ -323,16 +345,19 @@ def apply_support(build: str) -> None:
         # GUESS: the Spotlight fast-path comment is only true if test_spotlight_support passed.
         (ROOT / "src/providers/spotlight.m", f"// On {plain(old)} the", f"// On {plain(new)} the"),
     )
+    pending = {}
     for path, before, after in edits:
         text = path.read_text(encoding="utf-8")
         if before not in text:
             raise SystemExit(f"{path.relative_to(ROOT)}: expected text not found: {before!r}")
-        path.write_text(text.replace(before, after, 1), encoding="utf-8")
+        pending[path] = text.replace(before, after, 1)
+    for path, updated in pending.items():
+        path.write_text(updated, encoding="utf-8")
         print(f"edited {path.relative_to(ROOT)}")
     subprocess.run([sys.executable, str(ROOT / "scripts/build_installer.py")], cwd=ROOT, check=True)
     print("rebuilt install.sh")
     print("\nSuggested commit message:\n")
-    print(f"Support macOS 27.3 beta build {build}\n")
+    print(f"Support macOS build {build}\n")
     print(f"Validated by scripts/validate_build.py (tests/validation/{build}/report.md):")
     print("preflight, full test suite with real-framework tests, live install and scene audit passed.")
     print("\nReminder: reinstall without --allow-unverified so the persisted opt-in is cleared.")
@@ -346,7 +371,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--build", help="override the detected build (for --apply-support only)")
     args = parser.parse_args(argv)
 
-    build = args.build or loader.current_build()
+    if args.build is not None and not args.apply_support:
+        parser.error("--build is only valid with --apply-support")
+    if args.live and args.apply_support:
+        parser.error("--live cannot be combined with --apply-support")
+    build = args.build if args.build is not None else loader.current_build()
+    if not re.fullmatch(r"[0-9]+[A-Z][0-9]+[a-z]?", build):
+        parser.error("Invalid macOS build identifier")
     if args.apply_support:
         apply_support(build)
         return 0
@@ -356,7 +387,10 @@ def main(argv: list[str] | None = None) -> int:
           + (" (already supported)" if build in loader.SUPPORTED_BUILDS else " (candidate)"), flush=True)
     stage_preflight(report)
     stage_tests(report)
-    if args.live:
+    if args.live and (report.stages["preflight"]["status"] == "FAIL"
+                      or report.stages["tests"]["status"] != "PASS"):
+        report.stage("live", "SKIP", {}, ["preflight failed or tests incomplete"])
+    elif args.live:
         stage_live(report)
         if report.stages["live"]["status"] != "FAIL":
             stage_audit(report, interactive=not args.non_interactive)

@@ -5,7 +5,9 @@ import io
 import os
 from pathlib import Path
 import plistlib
+import struct
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -21,7 +23,8 @@ EMBEDDED_LOADER = TEXT.split("<<'MACISLAND_LOADER_PY'\n", 1)[1].split("\nMACISLA
 EMBEDDED_MANAGER = TEXT.split("<<'MACISLAND_MANAGER'\n", 1)[1].split("\nMACISLAND_MANAGER", 1)[0]
 
 loader = types.ModuleType("embedded_loader")
-exec(compile(MODULAR_LOADER, str(ROOT / "src/loader/loader.py"), "exec"), loader.__dict__)
+with patch.object(sys, "path", [str(ROOT / "src/loader"), *sys.path]):
+    exec(compile(MODULAR_LOADER, str(ROOT / "src/loader/loader.py"), "exec"), loader.__dict__)
 
 
 class SourceParityTests(unittest.TestCase):
@@ -175,6 +178,7 @@ class MusicProviderTests(unittest.TestCase):
             with patch.dict(os.environ, env or {}, clear=False), \
                  patch.object(loader, "music_pid", return_value="123"), \
                  patch.object(loader, "available_provider_pid"), \
+                 patch.object(loader, "process_identity", return_value="123@start"), \
                  patch.object(loader.subprocess, "check_output", return_value=build or loader.SUPPORTED_BUILDS[0]), \
                  patch.object(loader.subprocess, "run", side_effect=execute), \
                  patch.object(loader.time, "sleep"), \
@@ -213,10 +217,11 @@ class MusicProviderTests(unittest.TestCase):
         clock = next(spec for spec in loader.PROVIDERS if spec.name == "clock")
         for spec, reopened in ((MUSIC_SPEC, False), (clock, True)):
             with self.subTest(spec=spec.name):
-                pids = iter(["123", "123", "456"])
+                pids = iter(["123", "456"])
                 with patch.object(loader, "prepare_provider",
-                                  side_effect=loader.TaintedProviderError("hung")), \
+                                  side_effect=loader.TaintedProviderError("hung", "123", "123@start")), \
                      patch.object(loader, f"{spec.name}_pid", side_effect=lambda: next(pids)), \
+                     patch.object(loader, "process_identity", return_value="123@start"), \
                      patch.object(loader.os, "kill") as kill, \
                      patch.object(loader.subprocess, "run") as run, \
                      patch.object(loader.time, "sleep"), \
@@ -229,8 +234,19 @@ class MusicProviderTests(unittest.TestCase):
     def test_tainted_provider_that_already_restarted_is_left_alone(self):
         with patch.object(loader, "music_pid", return_value="999"), \
              patch.object(loader.os, "kill") as kill:
-            self.assertFalse(loader.restart_tainted_provider(MUSIC_SPEC, "123"))
+            self.assertFalse(loader.restart_tainted_provider(MUSIC_SPEC, "123", "123@old"))
         kill.assert_not_called()
+
+    def test_timeout_never_kills_a_replacement_process_or_reused_pid(self):
+        for pid, identity in (("456", "456@new"), ("123", "123@new"), ("123", None)):
+            with self.subTest(pid=pid, identity=identity), \
+                 patch.object(loader, "prepare_provider",
+                              side_effect=loader.TaintedProviderError("hung", "123", "123@old")), \
+                 patch.object(loader, "music_pid", return_value=pid), \
+                 patch.object(loader, "process_identity", return_value=identity), \
+                 patch.object(loader.os, "kill") as kill, patch("sys.stderr", new=io.StringIO()):
+                self.assertIsNone(loader.prepare_spec_safely(MUSIC_SPEC, Path("/x"), "/lldb", launch=False))
+                kill.assert_not_called()
 
     def test_ordinary_provider_failure_does_not_restart_it(self):
         with patch.object(loader, "prepare_provider", side_effect=RuntimeError("rejected")), \
@@ -350,9 +366,9 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
-                loader.inject(state, only_unpatched_providers=True, launch_music=False)
-            self.assertEqual([call.args[0].name for call in prep.call_args_list], ["spotlight", "banner", "airdrop", "facetime"])
-            self.assertEqual(state["menubar"], "456@t")
+                library.with_name("notch-music.dylib").touch()
+                loader.apply_providers(library, state, automatic=True)
+            prep.assert_not_called()
             self.assertEqual(state["music"], "77@t")
             self.assertEqual(state["clock"], "88@t")
 
@@ -378,7 +394,7 @@ class StrategyTests(unittest.TestCase):
                  patch.object(loader, "process_age", return_value=3), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
-                loader.inject(state, launch_music=False)
+                loader.inject(state)
             self.assertNotIn("airdrop", [call.args[0].name for call in prep.call_args_list])
             self.assertNotIn("airdrop", state)
 
@@ -499,13 +515,22 @@ class EnsureTests(unittest.TestCase):
 
     def test_restarted_menu_bar_agent_is_patched_without_reattaching_patched_providers(self):
         state, inject, _ = self.run_ensure({"menubar": "9@old"})
-        inject.assert_called_once_with(state, only_unpatched_providers=True, launch_music=False)
+        inject.assert_called_once_with(state, skip_providers=True)
         self.assertEqual(len(state["menubar_attempts"]), 1)
+
+    def test_menu_bar_restart_respects_provider_pause(self):
+        attempts = [loader.time.time() - 2] * 3
+        state, inject, prepare = self.run_ensure(
+            {"menubar": "9@old", "music_attempts": attempts, "music_paused": True},
+            music="2@new", music_library=True)
+        inject.assert_called_once_with(state, skip_providers=True)
+        prepare.assert_not_called()
+        self.assertTrue(state["music_paused"])
+        self.assertEqual(state["music_attempts"], attempts)
 
     def test_heavy_load_patches_the_island_but_defers_providers(self):
         state, inject, _ = self.run_ensure({"menubar": "9@old"}, overloaded=True)
-        inject.assert_called_once_with(state, only_unpatched_providers=True, launch_music=False,
-                                       skip_providers=True)
+        inject.assert_called_once_with(state, skip_providers=True)
         self.assertTrue(state["load_deferred"])
 
     def test_heavy_load_spends_no_provider_attempts_and_resumes_when_quiet(self):
@@ -559,7 +584,7 @@ class EnsureTests(unittest.TestCase):
                                                  music="2@b", music_library=True)
         inject.assert_not_called()
         self.assertEqual(self.prepared, ["music"])
-        self.assertEqual(prepare.call_args.kwargs, {"launch": False})
+        self.assertEqual(prepare.call_args.kwargs, {"launch": False, "expected_identity": "2@b"})
 
     def test_new_spotlight_process_is_patched_once_without_restarting_the_menu_bar(self):
         state, inject, _ = self.run_ensure(
@@ -678,6 +703,8 @@ class ManagerTests(unittest.TestCase):
             self.manager = types.ModuleType("embedded_manager")
             exec(compile(MODULAR_MANAGER, str(ROOT / "src/installer/manager.py"), "exec"),
                  self.manager.__dict__)
+        for name in self.manager.LOADER_MODULES:
+            (self.source / name).write_text("module", encoding="utf-8")
         self.calls = []
         self.spotlight_pid = None
 
@@ -708,10 +735,56 @@ class ManagerTests(unittest.TestCase):
         m.AGENT.parent.mkdir(parents=True)
         for path in (m.ROOT / "island.dylib", m.ROOT / "loader.py", m.MUSIC, m.AGENT):
             path.write_text("old", encoding="utf-8")
-        m.BACKUP.mkdir()
-        state = {"version": 1, "preferences": [], "auxiliary_existed": {},
-                 "files": {name: {"existed": False, "mode": 0o644} for name in m.FILES}}
+        state = {"version": 2, "preferences": [], "auxiliary_existed": {}, "files": list(m.FILES)}
         m.STATE.write_bytes(plistlib.dumps(state))
+
+    def test_legacy_receipt_retires_only_after_a_successful_install(self):
+        m = self.manager
+        m.LEGACY_STATE.parent.mkdir(parents=True)
+        old = {"version": 1, "preferences": [], "auxiliary_existed": {},
+               "files": {name: {"existed": False} for name in m.FILES if name not in m.LOADER_MODULES}}
+        m.LEGACY_STATE.write_bytes(plistlib.dumps(old))
+        with patch.object(m.subprocess, "run", side_effect=RuntimeError("failed")), \
+             patch("sys.stderr", new=io.StringIO()), self.assertRaisesRegex(RuntimeError, "failed"):
+            m.install()
+        self.assertEqual(m.installation_state(), old)
+        self.assertFalse(m.STATE.exists())
+        with patch.object(m.subprocess, "run"), patch("sys.stdout", new=io.StringIO()):
+            m.install()
+        self.assertFalse(m.LEGACY_STATE.parent.exists())
+        self.assertEqual(m.installation_state()["version"], 2)
+        self.assertTrue(all((m.ROOT / name).is_file() for name in m.LOADER_MODULES))
+
+    def test_removal_restores_each_preference_domain_only_once(self):
+        m = self.manager
+        group = m.PREFERENCES
+        fallback = [("com.apple.MenuBarAgent", k, v) for _, k, v in group[:2]] + group[2:]
+        for domain, key, value in fallback[:2]:
+            self.saved_preferences[domain, key] = {"present": True, "value": not value}
+        original = dict(self.saved_preferences)
+        with patch.object(m, "active_preferences", side_effect=[group, fallback, group]), \
+             patch.object(m.subprocess, "run"), patch("sys.stdout", new=io.StringIO()):
+            for _ in range(3):
+                m.install()
+            receipt = m.installation_state()
+            self.assertEqual(len(receipt["preferences"]), len(original))
+            m.restore_original(receipt)
+        for pair, saved in original.items():
+            self.assertEqual({k: self.saved_preferences[pair][k] for k in saved}, saved)
+
+    def test_foreign_container_files_survive_install_upgrade_and_removal(self):
+        m = self.manager
+        dest = m.CALL_CONTAINER_COPY
+        dest.parent.mkdir(parents=True)
+        dest.write_bytes(b"foreign")
+        with patch.object(m.subprocess, "run"), patch("sys.stdout", new=io.StringIO()):
+            m.install()
+            m.install()
+            self.assertEqual(m.installation_state()["call_copy_digests"], [])
+            with self.assertRaises(RuntimeError):
+                m.mi_state.check_call_destination(dest, m.CALL)
+            m.restore_original(m.installation_state())
+        self.assertEqual(dest.read_bytes(), b"foreign")
 
     def test_failed_upgrade_returns_to_the_working_version_and_reruns_previous_loader(self):
         self.existing_install()
@@ -735,7 +808,7 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse((m.ROOT / "loader-state.json").exists())
         self.assertEqual(sub_calls[-1], (["/usr/bin/python3", str(m.ROOT / "loader.py")], False))
         self.assertEqual(self.saved_preferences, original_preferences)
-        self.assertTrue(m.STATE.is_file(), "the original backup must survive a failed upgrade")
+        self.assertTrue(m.STATE.is_file(), "the installation receipt must survive a failed upgrade")
         self.assertIn(("/bin/launchctl", "bootstrap", m.DOMAIN, str(m.AGENT)), self.calls)
         self.assertFalse(any(args[-1].endswith("/com.apple.campo") for args in self.calls))
 
@@ -836,7 +909,7 @@ class ManagerTests(unittest.TestCase):
             m.restore_original(state)
         self.assertEqual(self.calls[0], ("/bin/launchctl", "bootout", m.DOMAIN, str(m.AGENT)))
         self.assertIn(("/usr/bin/python3", str(self.source / "loader.py"), "--stop-providers", "--json"), self.calls)
-        self.assertFalse(m.BACKUP.exists())
+        self.assertFalse(m.STATE.exists())
 
     def test_stop_installed_providers_parses_json_and_legacy_fallback(self):
         self.existing_install()
@@ -874,7 +947,6 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(m.ALLOW_UNVERIFIED_FILE.stat().st_mode & 0o777, 0o600)
 
         # Failed upgrade without the flag must restore the prior allow-unverified marker.
-        m.shutil.rmtree(self.source / "previous", ignore_errors=True)
         def fail_loader(argv, **kwargs):
             if kwargs.get("check"):
                 raise subprocess.CalledProcessError(1, argv)
@@ -888,7 +960,6 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(m.ALLOW_UNVERIFIED_FILE.is_file())
 
         # Successful reinstall without the flag clears the marker cleanly.
-        m.shutil.rmtree(self.source / "previous", ignore_errors=True)
         with patch.dict(os.environ, {m.ALLOW_UNVERIFIED_ENV: ""}, clear=False), \
              patch.object(m.subprocess, "run"), patch("sys.stdout", new=io.StringIO()):
             m.install()
@@ -922,7 +993,7 @@ class ManagerTests(unittest.TestCase):
         with patch.object(m, "run", return_value=full_off):
             self.assertEqual(m.active_preferences(), m.PREFERENCES)
 
-    def test_backup_and_restore_preserve_preexisting_symlinks(self):
+    def test_unmanaged_symlinks_are_not_replaced(self):
         m = self.manager
         m.ROOT.mkdir(parents=True)
         m.AGENT.parent.mkdir(parents=True)
@@ -930,12 +1001,9 @@ class ManagerTests(unittest.TestCase):
         external_target.write_text("external", encoding="utf-8")
         external_target.chmod(0o600)
         (m.ROOT / "island.dylib").symlink_to(external_target)
-        state = m.save_original()
-        self.assertTrue((m.BACKUP / "island.dylib").is_symlink())
-        m.replace_file(self.source / "island.dylib", m.ROOT / "island.dylib", 0o755)
-        self.assertFalse((m.ROOT / "island.dylib").is_symlink())
-        self.assertEqual(external_target.read_text(encoding="utf-8"), "external")
-        m.restore_original(state)
+        with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+            m.install()
+        self.assertFalse(m.STATE.exists())
         self.assertTrue((m.ROOT / "island.dylib").is_symlink())
         self.assertEqual(os.readlink(m.ROOT / "island.dylib"), str(external_target))
         self.assertEqual(external_target.stat().st_mode & 0o777, 0o600)
@@ -1094,18 +1162,47 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
         self.assertIn("architecture", payload)
         self.assertIn("scene_audit", payload)
 
+    def test_event_reader_consumes_all_ready_lines_and_keeps_split_events(self):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, "rb", buffering=0) as source, os.fdopen(write_fd, "wb", buffering=0) as writer:
+            reader = loader.mi_watch.EventReader(source)
+            writer.write(b"unrelated\nClockAngel\ncom.apple.In")
+            self.assertTrue(reader.read(0))
+            self.assertIsNone(reader.read(0))
+            writer.write(b"CallService\n")
+            self.assertTrue(reader.read(0))
+            writer.close()
+            self.assertFalse(reader.read(0))
+            self.assertTrue(reader.eof)
+
+    def test_unknown_age_is_not_reported_as_a_confirmed_grace_period(self):
+        spec = next(item for item in loader.PROVIDERS if item.name == "airdrop")
+        with patch.object(loader, "airdrop_pid", return_value="4"), \
+             patch.object(loader, "process_identity", return_value="4@test"), \
+             patch.object(loader, "process_age", return_value=None):
+            report = loader.provider_report({}, spec)
+            self.assertFalse(report["settling"])
+            self.assertIn("error", report)
+
+    def test_arch_detection_declines_ambiguous_or_unknown_slices(self):
+        import mi_processes
+        for choices in ([], ["arm64"], ["arm64e", "arm64e.x1"]):
+            with patch.object(mi_processes, "macho_slices", return_value=choices), \
+                 patch.object(mi_processes, "probe_best_slice", return_value=None):
+                self.assertFalse(loader.detect_executable_arch(__file__)["supported"])
+
     def test_macho_slices_and_arm64e_x1_detection_and_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             thin_e = root / "island.dylib"
             thin_x1 = root / "island-x1.dylib"
             fat = root / "MenuBarAgent"
-            thin_e.write_bytes(loader.struct.pack("<IIII", 0xFEEDFACF, loader.CPU_TYPE_ARM64, 0x80000002, 0))
-            thin_x1.write_bytes(loader.struct.pack("<IIII", 0xFEEDFACF, loader.CPU_TYPE_ARM64, 0x8000000C, 0))
+            thin_e.write_bytes(struct.pack("<IIII", 0xFEEDFACF, loader.CPU_TYPE_ARM64, 0x80000002, 0))
+            thin_x1.write_bytes(struct.pack("<IIII", 0xFEEDFACF, loader.CPU_TYPE_ARM64, 0x8000000C, 0))
             fat.write_bytes(
-                loader.struct.pack(">II", 0xCAFEBABE, 2)
-                + loader.struct.pack(">IIIII", loader.CPU_TYPE_ARM64, 0x80000002, 0, 0, 0)
-                + loader.struct.pack(">IIIII", loader.CPU_TYPE_ARM64, 0x8000000C, 0, 0, 0)
+                struct.pack(">II", 0xCAFEBABE, 2)
+                + struct.pack(">IIIII", loader.CPU_TYPE_ARM64, 0x80000002, 0, 0, 0)
+                + struct.pack(">IIIII", loader.CPU_TYPE_ARM64, 0x8000000C, 0, 0, 0)
             )
             self.assertEqual(loader.macho_slices(thin_e), ["arm64e"])
             self.assertEqual(loader.macho_slices(thin_x1), ["arm64e.x1"])
@@ -1149,7 +1246,7 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                  patch.object(loader, "process_identity", side_effect=lambda pid: pid and f"{pid}@t"), \
                  patch.object(loader, "prepare_spec_safely", return_value=None) as prep, \
                  patch.object(loader, "debugger_load", return_value=456):
-                loader.inject({}, launch_music=True)
+                loader.inject({})
             launches = {c.args[0].name: c.kwargs.get("launch") for c in prep.call_args_list}
             self.assertEqual(
                 launches,
@@ -1304,11 +1401,17 @@ class DiagnosticsAndWatcherTests(unittest.TestCase):
                 staged = loader.stage_provider_library(facetime_spec, src)
                 self.assertEqual(staged, container_lib / "MacIsland/notch-call.dylib")
                 self.assertEqual(staged.read_bytes(), b"mach-o-v1")
+                receipt = {"version": 2, "call_copy_digests": [loader.mi_state.file_digest(staged)]}
+                (src_dir / "installation.plist").write_bytes(plistlib.dumps(receipt))
                 # Updating the source bytes refreshes the staged copy atomically.
                 src.write_bytes(b"mach-o-v2")
                 staged2 = loader.stage_provider_library(facetime_spec, src)
                 self.assertEqual(staged2, staged)
                 self.assertEqual(staged2.read_bytes(), b"mach-o-v2")
+                staged2.write_bytes(b"unrelated file")
+                with self.assertRaisesRegex(RuntimeError, "unmanaged"):
+                    loader.stage_provider_library(facetime_spec, src)
+                self.assertEqual(staged2.read_bytes(), b"unrelated file")
                 # Non-sandboxed providers return their original path unchanged.
                 music_spec = next(spec for spec in loader.PROVIDERS if spec.name == "music")
                 self.assertEqual(loader.stage_provider_library(music_spec, src), src)

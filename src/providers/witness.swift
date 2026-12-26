@@ -46,34 +46,17 @@ func stackChildren(_ value: Any) -> [Any]? {
   return fields.children.map(\.value)
 }
 
-struct ScreenNotch {
-  let width: CGFloat
-  let height: CGFloat
-  // Widest span centered on the notch that still fits on the display.
-  let centeredDisplayWidth: CGFloat
-}
-
 func screenNotch(_ screen: NSScreen) -> ScreenNotch? {
-  guard screen.safeAreaInsets.top > 0,
-    let left = screen.auxiliaryTopLeftArea,
-    let right = screen.auxiliaryTopRightArea
+  guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea
   else { return nil }
-  let width = right.minX - left.maxX
-  guard width > 0 else { return nil }
-  let mid = (left.maxX + right.minX) * 0.5
-  let centeredWidth = 2 * min(mid - screen.frame.minX, screen.frame.maxX - mid)
-  guard centeredWidth > 0 else { return nil }
-  return ScreenNotch(
-    width: width, height: screen.safeAreaInsets.top, centeredDisplayWidth: centeredWidth)
+  return ScreenNotch.geometry(
+    frame: screen.frame, left: left, right: right, height: screen.safeAreaInsets.top)
 }
 
 func cutoutScreen(_ size: CGSize) -> NSScreen? {
   NSScreen.screens.first { screen in
-    guard let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
-      screen.safeAreaInsets.top > 0
-    else { return false }
-    return abs(right.minX - left.maxX - size.width) <= 4
-      && abs(screen.safeAreaInsets.top - size.height) <= 4
+    guard let notch = screenNotch(screen) else { return false }
+    return ScreenNotch.matches(notch.size, obstruction: size)
   }
 }
 

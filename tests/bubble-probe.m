@@ -5,6 +5,17 @@
 CATransform3D MacIslandDetachedBubbleTransform(CGRect frame, CGPoint anchor, NSRect cutout, CGFloat diameter);
 bool MacIslandIsMenuBarAgent(void) { return false; }
 
+void MacIslandTrackBubbleSceneForTesting(CALayer *scene, NSScreen *screen);
+@interface BubbleScreen : NSObject
+@end
+@implementation BubbleScreen
+- (BOOL)isKindOfClass:(Class)cls { return cls == NSScreen.class || [super isKindOfClass:cls]; }
+- (NSRect)frame { return NSMakeRect(0, 0, 1800, 1169); }
+- (NSEdgeInsets)safeAreaInsets { return NSEdgeInsetsMake(38, 0, 0, 0); }
+- (NSRect)auxiliaryTopLeftArea { return NSMakeRect(0, 1131, 790, 38); }
+- (NSRect)auxiliaryTopRightArea { return NSMakeRect(1010, 1131, 790, 38); }
+@end
+
 static int failures;
 #define CHECK(cond, msg) do { if (!(cond)) { failures++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)
 
@@ -28,6 +39,18 @@ int main(void) {
         CHECK(fabs(r.size.width - 32) < 0.1 && fabs(r.size.height - 32) < 0.1, "right size");
         CHECK(fabs(CGRectGetMinX(r) - 1048.5) < 0.01, "right keeps inner edge");
         CHECK(fabs(CGRectGetMidY(r) - CGRectGetMidY(right)) < 0.01, "right keeps vertical center");
+        NSScreen *screen = (NSScreen *)[BubbleScreen new];
+        CALayer *parent = [CALayer layer], *item = [CALayer layer];
+        item.frame = right;
+        [parent addSublayer:item];
+        MacIslandTrackBubbleSceneForTesting(parent, screen);
+        CHECK(fabs(item.sublayerTransform.m11 - 32.0 / 38) < 0.001, "tracked");
+        MacIslandTrackBubbleSceneForTesting(nil, nil);
+        CHECK(CATransform3DIsIdentity(item.sublayerTransform), "restored after display change");
+        MacIslandTrackBubbleSceneForTesting(parent, screen);
+        item.sublayerTransform = CATransform3DMakeScale(0.7, 0.7, 1);
+        MacIslandTrackBubbleSceneForTesting(nil, nil);
+        CHECK(fabs(item.sublayerTransform.m11 - 0.7) < 0.001, "native transform preserved");
         // Same result for a layer anchored at its origin.
         CGPoint origin = CGPointZero;
         CGRect o = applied(right, origin, MacIslandDetachedBubbleTransform(right, origin, cutout, 32));

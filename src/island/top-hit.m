@@ -184,62 +184,57 @@ static NSDictionary<NSString *, id> *disabledLayerActions(void) {
     return actions;
 }
 
-static BOOL isSolidContourFillLayer(CALayer *layer) {
-    return [layer.name hasPrefix:@"SimpleViewDisplayItem-"] &&
-           MacIslandIsOpaqueBlack(layer.backgroundColor) &&
-           !layer.contents &&
-           !MacIslandLayerHasSublayers(layer);
-}
-
-static void walkIslandHierarchy(NSWindow *window, CALayer *container, BOOL apply) {
+static void walkIslandHierarchy(NSWindow *window, CALayer *container, NSMutableArray *next) {
     NSArray<CALayer *> *children = MacIslandCopyLayerSublayers(container);
+    if (!children.count) return;
+    BOOL clipped = container.masksToBounds &&
+        (container.cornerRadius > 0 || MacIslandModelMaskObserver(container).applied);
     for (CALayer *child in children) {
-        if ([child.name isEqualToString:MacIslandTopUnderlayName]) {
-            continue;
-        }
-        if (isSolidContourFillLayer(container)) continue;
-        MacIslandNativeMaskObserver *observer = MacIslandModelMaskObserver(container);
-        BOOL maskedByNotch = (observer != nil && observer.applied);
-        if (isHitTestOpaqueLayer(child) && container.masksToBounds &&
-            (container.cornerRadius > 0 || maskedByNotch)) {
+        if ([child.name isEqualToString:MacIslandTopUnderlayName]) continue;
+        if (clipped && isHitTestOpaqueLayer(child)) {
             CALayer *underlay = existingTopUnderlay(child);
-            if (apply) {
-                stripInvertFilterFromContainer(container);
-                if (!underlay) {
-                    underlay = [CALayer layer];
-                    underlay.name = MacIslandTopUnderlayName;
-                    underlay.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-                    underlay.frame = child.bounds;
-                    underlay.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
-                    underlay.actions = disabledLayerActions();
-                    [child insertSublayer:underlay atIndex:0];
-                } else if (!CGRectEqualToRect(underlay.frame, child.bounds)) {
-                    underlay.frame = child.bounds;
-                }
-                [coveredIslands addObject:@[window, container, child]];
-            } else {
-                [underlay removeFromSuperlayer];
-                restoreInvertFilterOnContainer(container);
+            stripInvertFilterFromContainer(container);
+            if (!underlay) {
+                underlay = [CALayer layer];
+                underlay.name = MacIslandTopUnderlayName;
+                underlay.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+                underlay.frame = child.bounds;
+                underlay.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+                underlay.actions = disabledLayerActions();
+                [child insertSublayer:underlay atIndex:0];
+            } else if (!CGRectEqualToRect(underlay.frame, child.bounds)) {
+                underlay.frame = child.bounds;
             }
+            [next addObject:@[window, container, child]];
         }
-        walkIslandHierarchy(window, child, apply);
+        walkIslandHierarchy(window, child, next);
     }
 }
 
 static void scanTopHitWindows(void) {
-    BOOL apply = !invertColorsEnabled();
-    NSMutableArray<NSArray *> *nextCovered = [NSMutableArray array];
-    coveredIslands = nextCovered;
-
-    NSArray<NSWindow *> *windows = topHitCandidateWindows();
-
+    NSMutableArray<NSArray *> *next = [NSMutableArray array];
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    for (NSWindow *window in windows) {
-        if (!isIslandWindow(window)) continue;
-        CALayer *root = islandRootLayer(window);
-        if (root) walkIslandHierarchy(window, root, apply);
+    if (!invertColorsEnabled()) {
+        for (NSWindow *window in topHitCandidateWindows()) {
+            if (!isIslandWindow(window)) continue;
+            CALayer *root = islandRootLayer(window);
+            if (root) walkIslandHierarchy(window, root, next);
+        }
     }
+    // A removed window, a moved child and a container with a second hit
+    // layer each require different cleanup. Match by layer, not by index.
+    for (NSArray *old in coveredIslands) {
+        BOOL keepHit = NO, keepFilters = NO;
+        for (NSArray *entry in next) {
+            keepHit |= entry[2] == old[2];
+            keepFilters |= entry[1] == old[1];
+        }
+        if (!keepHit) [existingTopUnderlay(old[2]) removeFromSuperlayer];
+        if (!keepFilters) restoreInvertFilterOnContainer(old[1]);
+    }
+    coveredIslands = next;
+    if (redirectTargetWindow && !isIslandWindow(redirectTargetWindow)) redirectTargetWindow = nil;
     [CATransaction commit];
 }
 
@@ -408,7 +403,7 @@ static BOOL isTrackedMouseEvent(NSEventType type) {
 
 static void hookedSetHitTestsAsOpaque(CALayer *layer, SEL selector, BOOL value) {
     ((void (*)(id, SEL, BOOL))origSetHitTestsAsOpaque)(layer, selector, value);
-    if (value) scheduleTopHitScan();
+    scheduleTopHitScan();
 }
 
 static void hookedSetFilters(CALayer *layer, SEL selector, NSArray *filters) {
@@ -560,11 +555,18 @@ static void installTopHitHooks(void) {
         scanTopHitWindows();
     }];
 
+    for (NSNotificationName name in @[NSWindowDidChangeScreenNotification, NSWindowDidResizeNotification,
+                                      NSWindowWillCloseNotification, NSApplicationDidChangeScreenParametersNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *note) { scheduleTopHitScan(); }];
+    __block NSUInteger ticks = 0;
     topHitVerifyTimer = [NSTimer timerWithTimeInterval:0.5
                                                repeats:YES
                                                  block:^(__unused NSTimer *timer) {
         verifyTopRowHitShapes();
-        scanTopHitWindows();
+        // Event hooks cover ordinary changes. Keep a slower discovery pass
+        // for layers moved without any observable property change.
+        if (++ticks % 4 == 0) scheduleTopHitScan();
     }];
     topHitVerifyTimer.tolerance = 0.25;
     [NSRunLoop.mainRunLoop addTimer:topHitVerifyTimer forMode:NSRunLoopCommonModes];

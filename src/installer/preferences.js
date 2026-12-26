@@ -24,7 +24,7 @@ function run(args) {
     function storedValue() {
         // Read the exact preference plist through Foundation. A missing
         // file or not-yet-created Preferences subdirectory is normal on a
-        // fresh profile, while permission or parse errors must stop backup.
+        // fresh profile, while permission or parse errors must stop installation.
         var files = $.NSFileManager.defaultManager;
         var ancestor = storedFile.stringByDeletingLastPathComponent;
         while (!files.fileExistsAtPath(ancestor)) {

@@ -4,7 +4,6 @@
 #include <stdbool.h>
 
 __attribute__((visibility("hidden"))) bool MacIslandIsMenuBarAgent(void);
-__attribute__((visibility("hidden"))) BOOL MacIslandShortHostAvailable(void);
 
 // The upper shoulder joins the bezel outside the native content area. This is
 // the nominal width used for content margins and for screens without measured
@@ -29,10 +28,6 @@ static inline MacIslandNotchHardwareShape MacIslandNotchShapeForPanel(size_t pix
     // 14-inch MacBook Pro, 3024 x 1964, and unmeasured notched panels.
     return (MacIslandNotchHardwareShape){9.25, 20.5};
 }
-// Room for the full-height digits drawn above the short activity's controls.
-static const CGFloat MacIslandShortContentClearance = 14;
-// Keep room for native controls even before the Clock UI provider is patched.
-static const CGFloat MacIslandShortPanelClearance = 6;
 // AirDropUI's ObstructionClearingWidthLayout sizes vertical share/failure cards to 274pt
 // (224pt content + 25pt horizontal margins), while LowersBelowObstructionLayout places
 // top icons/previews at CGRectGetMaxY(integratedObstructionRect) - 9pt (tucked for iPhone's
@@ -83,19 +78,6 @@ static inline CGFloat MacIslandScreenExpandedMaxWidth(NSScreen *screen) {
     NSRect cutout = NSZeroRect;
     if (!MacIslandScreenNotchCutout(screen, &cutout)) return 0;
     return MacIslandExpandedMaxWidth(cutout.size.width, MacIslandCenteredDisplayWidth(screen, cutout));
-}
-
-static inline CGFloat MacIslandShortViewportInset(CGFloat cutoutHeight) {
-    return cutoutHeight + MacIslandShortContentClearance;
-}
-
-static inline NSRect MacIslandMakeShortObstructionSentinel(CGFloat midX, CGFloat cutoutHeight) {
-    return NSMakeRect(midX - 0.5, -MacIslandShortViewportInset(cutoutHeight) - 1, 1, 1);
-}
-
-static inline BOOL MacIslandIsShortObstructionSentinel(NSRect rect, CGFloat cutoutHeight) {
-    return NSEqualSizes(rect.size, NSMakeSize(1, 1)) &&
-           fabs(NSMaxY(rect) + MacIslandShortViewportInset(cutoutHeight)) <= 0.01;
 }
 
 __attribute__((visibility("hidden"))) NSString *MacIslandAuditLogPath(void);

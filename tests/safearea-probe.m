@@ -7,7 +7,6 @@
 #import "notch-layout.h"
 
 bool MacIslandIsMenuBarAgent(void) { return false; }
-BOOL MacIslandShortHostAvailable(void) { return YES; }
 extern BOOL MacIslandInstallSceneSettingsHooksForTesting(void);
 extern void MacIslandSyncHostedSceneMaximumContentWidthForTesting(NSUserDefaults *defaults);
 
@@ -235,8 +234,7 @@ int main(void) {
         [m1 setIntegratedObstructionRect:nativeObs];
 
         NSRect publishedObs = [[m1 integratedObstructionRect] rectValue];
-        if (MacIslandIsShortObstructionSentinel(publishedObs, 32) ||
-            fabs(publishedObs.size.width - 182.0) > 0.001 ||
+        if (fabs(publishedObs.size.width - 182.0) > 0.001 ||
             fabs(publishedObs.size.height - 34.0) > 0.001) {
             fprintf(stderr, "expected canonical 182x34 obstruction in B안, got (%.1f, %.1f, %.1f, %.1f)\n",
                     publishedObs.origin.x, publishedObs.origin.y, publishedObs.size.width, publishedObs.size.height);
