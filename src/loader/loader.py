@@ -31,7 +31,8 @@ from mi_processes import (
     HIGH_LOAD_PER_CPU, LAUNCHCTL, MENUBAR_EXE, MUSIC_EXE, SERVICE, SPOTLIGHT_EXE,
     check_debug_access, current_build, detect_displays, detect_executable_arch, find_lldb,
     has_library_mapping, is_library_mapped, is_traced, macho_slices, menu_bar_agent_pid,
-    parse_sip_status, probe_lldb_attach, process_age, process_identity, provider_pid, system_overloaded,
+    native_current_build, native_process_identities, parse_sip_status, probe_lldb_attach,
+    process_age, process_identity, provider_pid, system_overloaded,
 )
 from mi_state import REAPPLY_WINDOW, log, prune_expired_attempts, take_attempt
 from mi_watch import parse_connected_provider
@@ -856,8 +857,45 @@ def print_status(force_debugger):
     print_paused_components(paused_components(state, now))
 
 
+def watch_state_current(library_path):
+    """Fast in-process check using sysctl/libproc; avoids spawning subprocesses when idle."""
+    if not library_path.is_file():
+        return True
+    build = native_current_build()
+    if not build or not is_supported_build(build):
+        return False
+    state = load_state()
+    if state.get("load_deferred") or state.get("unsupported_build") or state.get("unverified_build"):
+        return False
+    for component in MANAGED_COMPONENTS:
+        if state.get(f"{component}_attempts") or state.get(f"{component}_settling"):
+            return False
+    executables = {"menubar": MENUBAR_EXE}
+    for spec in PROVIDERS:
+        if provider_library(library_path, spec).is_file():
+            executables[spec.name] = spec.executable
+    identities = native_process_identities(executables)
+    if identities is None:
+        return False
+    for name in executables:
+        running = identities.get(name, [])
+        if not running:
+            continue
+        if len(running) != 1 or running[0] != state.get(name):
+            return False
+    return True
+
+
+_DEFAULT_ENSURE = ensure
+
+
 def watch(**kwargs):
-    return mi_watch.watch(ensure, **kwargs)
+    def check(*, wait=False):
+        if not wait and ensure is _DEFAULT_ENSURE and watch_state_current(Path(LIBRARY)):
+            return
+        return ensure(wait=wait)
+
+    return mi_watch.watch(check, **kwargs)
 
 
 def summarize_scene_audit(audit_dir=None, *, start_offset=0):

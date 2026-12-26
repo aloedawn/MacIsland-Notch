@@ -1,5 +1,6 @@
 """Read-only host, executable and process inspection for MacIsland."""
 
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 LAUNCHCTL = "/bin/launchctl"
@@ -40,6 +42,136 @@ def system_overloaded(load=None, cpus=None):
 
 def current_build():
     return subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"], text=True).strip()
+
+
+_PROC_ALL_PIDS = 1
+_PROC_PIDTBSDINFO = 3
+_PROC_PIDPATHINFO_MAXSIZE = 4096
+_LIBSYSTEM = None
+_LIBSYSTEM_FAILED = False
+_CACHED_NATIVE_BUILD = None  # type: Optional[str]
+
+
+class _ProcBSDInfo(ctypes.Structure):
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+def _load_libsystem():
+    global _LIBSYSTEM, _LIBSYSTEM_FAILED
+    if _LIBSYSTEM is not None:
+        return _LIBSYSTEM
+    if _LIBSYSTEM_FAILED or sys.platform != "darwin":
+        return None
+    try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.sysctlbyname.argtypes = [
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.sysctlbyname.restype = ctypes.c_int
+        lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+        lib.proc_listpids.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int,
+        ]
+        lib.proc_pidinfo.restype = ctypes.c_int
+        lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        lib.proc_pidpath.restype = ctypes.c_int
+        _LIBSYSTEM = lib
+        return lib
+    except (OSError, AttributeError):
+        _LIBSYSTEM_FAILED = True
+        return None
+
+
+def native_current_build():
+    # type: () -> Optional[str]
+    """Read kern.osversion via sysctlbyname without spawning sw_vers."""
+    global _CACHED_NATIVE_BUILD
+    if _CACHED_NATIVE_BUILD is not None:
+        return _CACHED_NATIVE_BUILD
+    lib = _load_libsystem()
+    if lib is None:
+        return None
+    buf = ctypes.create_string_buffer(64)
+    size = ctypes.c_size_t(len(buf))
+    if lib.sysctlbyname(b"kern.osversion", buf, ctypes.byref(size), None, 0) != 0:
+        return None
+    value = buf.value.decode("utf-8", errors="ignore").strip()
+    if value:
+        _CACHED_NATIVE_BUILD = value
+        return value
+    return None
+
+
+def native_process_identities(executables):
+    # type: (Dict[str, str]) -> Optional[Dict[str, List[str]]]
+    """Return {name: ['pid@ctime', ...]} for current-user targets via libproc."""
+    lib = _load_libsystem()
+    if lib is None:
+        return None
+    nbytes = lib.proc_listpids(_PROC_ALL_PIDS, 0, None, 0)
+    if nbytes <= 0:
+        return None
+    count = (nbytes // ctypes.sizeof(ctypes.c_int)) + 64
+    pids = (ctypes.c_int * count)()
+    actual = lib.proc_listpids(_PROC_ALL_PIDS, 0, pids, ctypes.sizeof(pids))
+    if actual <= 0:
+        return None
+
+    uid = os.getuid()
+    by_exe = {exe: name for name, exe in executables.items()}
+    expected_names = {Path(exe).name.encode("utf-8", errors="surrogateescape") for exe in executables.values()}
+    expected_comms = {name[:15] for name in expected_names}
+    results = {name: [] for name in executables}  # type: Dict[str, List[str]]
+    info = _ProcBSDInfo()
+    info_size = ctypes.sizeof(info)
+    pathbuf = ctypes.create_string_buffer(_PROC_PIDPATHINFO_MAXSIZE)
+    npids = actual // ctypes.sizeof(ctypes.c_int)
+
+    for idx in range(npids):
+        pid = pids[idx]
+        if pid <= 0:
+            continue
+        if lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), info_size) != info_size:
+            continue
+        if info.pbi_uid != uid:
+            continue
+        raw_name = info.pbi_name
+        raw_comm = info.pbi_comm
+        if raw_name and raw_name not in expected_names and raw_comm not in expected_comms:
+            continue
+        plen = lib.proc_pidpath(pid, pathbuf, _PROC_PIDPATHINFO_MAXSIZE)
+        if plen <= 0:
+            continue
+        exe = pathbuf.value.decode("utf-8", errors="surrogateescape")
+        name = by_exe.get(exe)
+        if name is not None:
+            results[name].append(f"{pid}@{time.ctime(info.pbi_start_tvsec)}")
+    return results
 
 
 def _arch_name_for_cpu(cpu_type, cpu_subtype):

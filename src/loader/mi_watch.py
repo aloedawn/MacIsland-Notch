@@ -11,7 +11,8 @@ WATCH_LOG_PREDICATE = (
     'process == "MenuBarAgent" AND subsystem == "com.apple.FrontBoard" '
     'AND eventMessage CONTAINS "Client process connected"'
 )
-WATCH_FALLBACK_INTERVAL = 30.0
+WATCH_FALLBACK_INTERVAL = 300.0
+WATCH_UNAVAILABLE_FALLBACK_INTERVAL = 30.0
 WATCH_DEBOUNCE = 0.2
 PROVIDER_LOG_TOKENS = (
     ("MediaRemoteUIService", "music"),
@@ -105,7 +106,14 @@ def watch(ensure, *, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_D
             if stream is None:
                 stream = open_provider_log_stream()
                 reader = EventReader(stream.stdout) if stream and stream.stdout else None
-            remaining = max(0, next_check - time.monotonic())
+            active_interval = (
+                fallback_interval if reader is not None
+                else min(fallback_interval, WATCH_UNAVAILABLE_FALLBACK_INTERVAL)
+            )
+            now = time.monotonic()
+            if next_check > now + active_interval:
+                next_check = now + active_interval
+            remaining = max(0, next_check - now)
             matched = False
             if reader:
                 matched = reader.read(remaining)
@@ -123,7 +131,11 @@ def watch(ensure, *, fallback_interval=WATCH_FALLBACK_INTERVAL, debounce=WATCH_D
                 time.sleep(remaining)
             if not stop_requested and (matched or time.monotonic() >= next_check):
                 ensure()
-                next_check = time.monotonic() + fallback_interval
+                next_interval = (
+                    fallback_interval if reader is not None
+                    else min(fallback_interval, WATCH_UNAVAILABLE_FALLBACK_INTERVAL)
+                )
+                next_check = time.monotonic() + next_interval
     finally:
         close_stream(stream)
         for sig, handler in previous_handlers.items():
